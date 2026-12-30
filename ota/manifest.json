@@ -1,8 +1,8 @@
 {
-  "version": "1.0.38",
+  "version": "1.0.39",
   "board": "esp32-devkitc-32e-rev20",
-  "size": 1255168,
-  "sha256": "f47946c3b2e39122b0ef0dfb896cac4c03992c7f23118fa92f4b17c81c26ce92",
-  "url": "https://github.com/jeebot678/bitcoin-nixie-clock/releases/download/v1.0.38/firmware.bin",
-  "signature": "EHPHT7Hws2UXvQXuhkZG9q6O+0ujZydfl37MHo5Qi8sXnhxVCm5tXSKVWvgp3PVRxGqUZFZ2+qRHNyfoqmnc6WUtISJjyayZPyNL//LOhhLkhwSm7IFmqMu38+G21bFoAt+WD2/DaUGl+TH173/I73LFJTFiNfHfvqRRgF9ZdZIvdcvyFfYxDuYqSG5DRO07QEkNg8SIjZ+pbVvky9XHjkyOi1hWnfLeOzD5E+NlNaZKowjQCyt+ar2l/JJuJuQorDw3SgequDokC2yy7ghrax02+s4lHxb889Mi+ibhwMZhg59OdlUe5apou4neQdD8KyXf99LkfjqdixC0QgwSMQ=="
+  "size": 1253744,
+  "sha256": "7e771f79695139339e78f55129049ad9e0092fa803158a9c4d3f4596f97d6f77",
+  "url": "https://github.com/jeebot678/bitcoin-nixie-clock/releases/download/v1.0.39/firmware.bin",
+  "signature": "Hg+l1iaWPfp+52wfhLSLlxjuWTpLCoG1DHLtjos+PXL4uiHaQPJRlZvwOg7B9lAVQ7IIuIEkvIhLxH5R5sXanAiN4j8qsTG8mEm7x3dQd0ttuwkSOhJ8dfQO6bXBI4dHYTxpsh0+F0+jc3ppnruJtTnUAlMjr7YfDCtSvtqEw8OmRS0nxv63GNcdTz1P48GrigSxyTVsfXGegMzdXmeJiD6/3RPeULPhUQAkprTqN78mF/maPnZTiMKaHfMXwuBr4RGLwnEG/XtVkHA8JXTKvcffO0bhkvrnaE68lpNguJbHzlJJFvUWy8pUkE4QE6TtZFlZ8za0lxiRKFcXKnjyPw=="
 }
