@@ -12,11 +12,12 @@
 struct Queue {std::deque<std::vector<uint8_t>> values;size_t capacity,itemSize;Queue(size_t count,size_t size):capacity(count),itemSize(size){}};
 using QueueHandle_t=Queue*;
 constexpr int pdTRUE=1,pdPASS=1;
-bool failQueue=false,failTask=false;unsigned queues=0;
-QueueHandle_t xQueueCreate(int count,size_t size){assert(count==16);if(failQueue)return nullptr;++queues;return new Queue(count,size);}
+bool failQueue=false,failFxQueue=false,failTask=false;unsigned queues=0;
+QueueHandle_t xQueueCreate(int count,size_t size){assert(count==1);if(failQueue||(failFxQueue&&queues==1))return nullptr;++queues;return new Queue(count,size);}
 void vQueueDelete(QueueHandle_t queue){delete queue;--queues;}
-int xQueueSend(QueueHandle_t queue,const void* data,int){if(queue->values.size()==queue->capacity)return 0;queue->values.emplace_back(queue->itemSize);memcpy(queue->values.back().data(),data,queue->itemSize);return pdTRUE;}
-int xQueueReceive(QueueHandle_t queue,void* data,int){if(queue->values.empty())return 0;memcpy(data,queue->values.front().data(),queue->itemSize);queue->values.pop_front();return pdTRUE;}
+int xQueueOverwrite(QueueHandle_t queue,const void* data){assert(queue->capacity==1);if(queue->values.empty())queue->values.emplace_back(queue->itemSize);memcpy(queue->values.front().data(),data,queue->itemSize);return pdTRUE;}
+int xQueuePeek(QueueHandle_t queue,void* data,int){if(queue->values.empty())return 0;memcpy(data,queue->values.front().data(),queue->itemSize);return pdTRUE;}
+int xQueueReceive(QueueHandle_t queue,void* data,int wait){if(!xQueuePeek(queue,data,wait))return 0;queue->values.pop_front();return pdTRUE;}
 int xTaskCreatePinnedToCore(void(*)(void*),const char*,unsigned stack,void* argument,unsigned priority,void*,int core){assert(stack==9216&&priority==0&&core==0&&argument);return failTask?0:pdPASS;}
 unsigned testTaskPriority=0;std::vector<unsigned> priorityChanges;
 void vTaskPrioritySet(void*,unsigned priority){testTaskPriority=priority;priorityChanges.push_back(priority);}
@@ -285,7 +286,10 @@ int main(int argc,char** argv){
   BoundedWebSocketTls bounded;assert(bounded.handshakeSeconds==20&&bounded.timeoutSeconds==3&&!bounded.verified);bounded.setCACertBundle(caBundle);assert(bounded.verified);
   uint32_t idleAt=testMillis;uint8_t byte;assert(bounded.read()<0&&testMillis==idleAt+1);
   assert(bounded.read(&byte,0)==0&&testMillis==idleAt+1);bounded.data={42,43};assert(bounded.read()==42&&bounded.read(&byte,1)==1&&byte==43);
-  failQueue=true;assert(!live::begin()&&!queues);failQueue=false;failTask=true;assert(!live::begin()&&!queues);failTask=false;assert(live::begin()&&queues==2);assert(providers[0]==0&&providers[1]==4);slots[1].nextProvider=2; // Exercise Kraken fallback while checking preferred IDs.
+  failQueue=true;assert(!live::begin()&&!queues);failQueue=false;
+  failFxQueue=true;assert(!live::begin()&&!queues);failFxQueue=false;
+  failTask=true;assert(!live::begin()&&!queues);failTask=false;
+  assert(live::begin()&&queues==4);assert(providers[0]==0&&providers[1]==4);slots[1].nextProvider=2; // Exercise Kraken fallback while checking preferred IDs.
   steps();assert(!liveSockets()&&live::status().paused);WiFi.connection=WL_CONNECTED;steps();assert(!liveSockets());
   testEpoch=btc::isoTimestamp("2026-10-11T05:34:22Z");assert(live::pauseAndWait(0));steps();assert(!liveSockets());live::resume();
   live::httpBusy(true);steps();assert(!liveSockets());live::httpBusy(false);
@@ -304,28 +308,78 @@ int main(int argc,char** argv){
   primary.socket->emit(WStype_TEXT,coinbase);
   for(unsigned i=0;i<100;++i)secondary.socket->emit(WStype_TEXT,kraken);
   live::Tick tick;std::set<unsigned> seen;
-  while(live::receive(tick)){seen.insert(tick.source);assert(tick.quote.price>83000&&tick.quote.timestamp>0);}
+  while(live::receive(tick)){assert(seen.insert(tick.source).second);assert(tick.quote.price>83000&&tick.quote.timestamp>0);}
   assert(seen.size()==2&&live::status().quotes==101&&live::fresh(testMillis)); // A busy feed cannot erase the other slot.
-  assert(live::status().dropped==84&&live::status().providers==3);
+  assert(live::status().dropped==99&&live::status().providers==3);
   assert(live::status().quoteCounts[0]==1&&live::status().quoteCounts[1]==100);
-  // Every real price in a matched-trade batch reaches the main loop, rather
-  // than overwriting one latest-value cell and losing candle highs/lows.
+  // A matched-trade batch leaves only its newest trade pending.
   const std::string batch="{\"channel\":\"trade\",\"type\":\"update\",\"data\":["
     "{\"symbol\":\"BTC/USD\",\"price\":83009.1,\"trade_id\":1,\"timestamp\":\"2026-10-11T05:34:21.100Z\"},"
     "{\"symbol\":\"BTC/USD\",\"price\":83015.5,\"trade_id\":2,\"timestamp\":\"2026-10-11T05:34:21.200Z\"},"
     "{\"symbol\":\"BTC/USD\",\"price\":83002.7,\"trade_id\":3,\"timestamp\":\"2026-10-11T05:34:21.300Z\"}]}";
   secondary.socket->emit(WStype_TEXT,batch);
-  for(double price:{83009.1,83015.5,83002.7})assert(live::receive(tick)&&tick.source==1&&std::abs(tick.quote.price-price)<1e-6&&tick.quote.timestampMs>0&&!tick.fx);
+  assert(live::receive(tick)&&tick.source==1&&std::abs(tick.quote.price-83002.7)<1e-6&&tick.quote.timestampMs==uint64_t(testEpoch)*1000-700&&!tick.fx);
+  assert(!live::receive(tick));
   secondary.socket->emit(WStype_TEXT,kraken);assert(live::receive(tick)); // Ticker messages cannot reset the trade ID fence.
   secondary.socket->emit(WStype_TEXT,batch);assert(!live::receive(tick));
   std::string exchangeFx="{\"channel\":\"ticker\",\"type\":\"update\",\"data\":[{\"symbol\":\"USDT/USD\",\"last\":0.99883,\"timestamp\":\"2026-10-11T05:34:22Z\"}]}";
   unsigned pricesBefore=live::status().quotes;
   secondary.socket->emit(WStype_TEXT,exchangeFx);assert(live::receive(tick)&&tick.source==1&&std::abs(tick.fx-0.99883)<1e-9&&!tick.quote.price);
   assert(live::status().quotes==pricesBefore); // FX updates are never counted as Bitcoin prices.
+  // Saturate both slots without reading. Late market data cannot replace a
+  // newer pending tick, and equal timestamps follow actual arrival order.
+  auto sendPrice=[&](Slot& slot,double value,unsigned ms){
+    live::Tick incoming;incoming.quote.price=value;incoming.quote.timestamp=uint32_t(testEpoch);
+    incoming.quote.timestampMs=uint64_t(testEpoch)*1000+ms;
+    slot.enqueue(incoming,testMillis);
+  };
+  for(unsigned i=0;i<1000;++i){
+    sendPrice(primary,83000+i,i);
+    sendPrice(secondary,84000+i,i);
+    if(i==500)secondary.socket->emit(WStype_TEXT,exchangeFx);
+  }
+  sendPrice(primary,82000,998);
+  sendPrice(secondary,85555,999);
+  assert(live::receive(tick)&&tick.source==1&&std::abs(tick.fx-0.99883)<1e-9&&!tick.quote.price);
+  uint32_t sequence[2]={};
+  for(unsigned i=0;i<2;++i){
+    assert(live::receive(tick)&&tick.source<2&&!tick.fx&&tick.receivedAt==testMillis);
+    assert(tick.quote.price==(tick.source?85555:83999)&&tick.quote.timestampMs==uint64_t(testEpoch)*1000+999);
+    sequence[tick.source]=tick.sequence;
+  }
+  assert(sequence[0]&&sequence[1]>sequence[0]&&!live::receive(tick));
+  sendPrice(secondary,83333,999);secondary.socket->emit(WStype_TEXT,exchangeFx);
+  assert(live::receive(tick)&&std::abs(tick.fx-0.99883)<1e-9);
+  assert(live::receive(tick)&&tick.quote.price==83333&&!live::receive(tick));
+  // One regular loop call plus a bounded drain of already-buffered frames.
+  // Only the last price from each pass reaches the main loop.
+  for(unsigned i=1;i<=16;++i){
+    std::string frame=coinbase;
+    frame.replace(frame.find("83007"),5,std::to_string(83000+i));
+    primary.socket->buffer(frame);
+  }
+  unsigned regularLoops=0;
+  socketLoopHook()=[&](bool pending){assert(!pending);++regularLoops;};
+  auto drainPass=[&](unsigned last){
+    unsigned calls=regularLoops;
+    primary.step();
+    assert(regularLoops==calls+1&&live::receive(tick)&&tick.quote.price==83000+last&&!live::receive(tick));
+  };
+  drainPass(8);
+  primary.socket->afterFrame=[](){++testMillis;};drainPass(11);
+  primary.socket->afterFrame=[](){pauseRequested=true;};drainPass(12);live::resume();
+  primary.socket->afterFrame=[](){primaryReserved=true;};drainPass(13);primaryReserved=false;
+  primary.socket->afterFrame={};drainPass(16);socketLoopHook()={};
   primary.socket->emit(WStype_TEXT,"{\"channel\":\"heartbeat\"}");primary.socket->emit(WStype_TEXT,std::string(8193,'x'));
   primary.socket->emit(WStype_TEXT,"{\"channel\":\"ticker\",\"type\":\"update\",\"data\":[{\"symbol\":\"ETH/USD\",\"last\":4000,\"timestamp\":\"2026-10-11T05:34:22Z\"}]}");
   assert(!live::receive(tick));testMillis+=5000;assert(!live::fresh(testMillis));
+  // A delayed TCP read cannot mark stale prices fresh or suppress fallback.
+  uint32_t priorQuotes=primary.quotes,priorReceipt=primary.receivedAt,priorRejects=primary.rejected;
+  testEpoch+=6;primary.socket->buffer(coinbase);primary.step();
+  assert(!live::receive(tick)&&primary.quotes==priorQuotes&&primary.receivedAt==priorReceipt);
+  assert(primary.rejected==priorRejects+1&&!live::fresh(testMillis));
   secondary.socket->emit(WStype_TEXT,exchangeFx);assert(live::receive(tick)&&tick.fx>0.5&&!live::fresh(testMillis));
+  testEpoch-=6;
   // Dispatch alone must not tear down either established subscription.
   live::httpBusy(true);steps();assert(primary.connected&&secondary.connected&&!secondaryReserved);
   assert(live::prepareHttp(8192,0));primary.socket->emit(WStype_TEXT,coinbase);assert(live::receive(tick)&&tick.source==0);
@@ -443,6 +497,6 @@ int main(int argc,char** argv){
   convertedBookStatusTests();
   priorityTransitionTests();
   healthyFallbackRecoveryTests();
-  for(auto& slot:slots){slot.close();vQueueDelete(slot.ticks);slot.ticks=nullptr;}assert(!queues&&!liveSockets());
-  std::cout<<"PASS: dual live workers, bounded burst queues, USD/USDT parsers, channel binding/deduplication, current-book liveness without synthetic quotes, HTTP memory reservation, uninterrupted primary, failover/backoff, Wi-Fi/SNTP, OTA pause and rollover\n";
+  for(auto& slot:slots){slot.close();vQueueDelete(slot.fxTicks);vQueueDelete(slot.ticks);slot.fxTicks=slot.ticks=nullptr;}assert(!queues&&!liveSockets());
+  std::cout<<"PASS: dual live workers, latest-only BTC and FX mailboxes, USD/USDT parsers, channel binding/deduplication, current-book liveness without synthetic quotes, HTTP memory reservation, uninterrupted primary, failover/backoff, Wi-Fi/SNTP, OTA pause and rollover\n";
 }

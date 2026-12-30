@@ -99,13 +99,20 @@ class PriceGuard {
   double price = 0;
   uint32_t acceptedAt = 0;
   bool confirmed() const { return confirmed_; }
+  // An independent observation can confirm a newer price without replacing
+  // it, renewing its age, or seeding a pending jump from a late response.
+  bool corroborate(double value, size_t source, uint32_t now) {
+    if (!price || !validPrice(value) || uint32_t(now-acceptedAt)>=600000 ||
+        std::abs(value/price-1)>(confirmed_?0.05:0.01)) return false;
+    if (source!=initialSource_) confirmed_=true;
+    return true;
+  }
   bool accept(double value, size_t source, uint32_t now) {
     if (!validPrice(value)) return false;
     if (!price) {
       price=value;acceptedAt=now;initialSource_=source;return true;
     }
-    if (uint32_t(now - acceptedAt) < 600000 && std::abs(value / price - 1) <= (confirmed_?0.05:0.01)) {
-      if (source!=initialSource_) confirmed_=true;
+    if (corroborate(value,source,now)) {
       price = value; acceptedAt = now; pending_ = 0; return true;
     }
     if (pending_ && source != pendingSource_ && uint32_t(now - pendingAt_) <= 60000 && std::abs(value / pending_ - 1) <= 0.01) {

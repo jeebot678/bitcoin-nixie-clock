@@ -20,16 +20,19 @@ import time
 import serial
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-FRAME = re.compile(r"Nixie frame at (\d+) ms: ([\d.]+) interval=(\d+) ms gap=(\d+) ms quoteAge=(\d+) ms(?: source=(\S+) digits=(\d+))?(?: cosmetic=(yes|no))?")
+FRAME = re.compile(r"Nixie frame at (\d+) ms: ([\d.]+) interval=(\d+) ms gap=(\d+) ms quoteAge=(\d+) ms"
+                   r"(?: source=(\S+) digits=(\d+))?(?: cosmetic=(yes|no))?(?: estimated=(yes|no))?")
 STATE = re.compile(r"stream=(connected|offline) quotes=(\d+) accepted=(\d+)")
 
 
 def summarize(text, duration, version, interval, minimum_frames, max_jitter=10,
               max_quote_age=None, minimum_sources=0, minimum_motion=0):
     errors = []
+    latest_only = bool(re.fullmatch(r"\d+\.\d+\.\d+", version)) and tuple(map(int, version.split("."))) >= (1, 0, 39)
     frames = [dict(at=int(a), price=float(p), interval=int(i), gap=int(g), quote_age=int(q),
-                   source=s or None, digits=int(d) if d else int(float(p)+0.5),cosmetic=c=="yes")
-              for a, p, i, g, q, s, d, c in FRAME.findall(text)]
+                   source=s or None, digits=int(d) if d else int(float(p)+0.5), reported=bool(d),
+                   cosmetic=c=="yes", estimated=e)
+              for a, p, i, g, q, s, d, c, e in FRAME.findall(text)]
     counts = [(state, int(quotes), int(accepted)) for state, quotes, accepted in STATE.findall(text)]
     if f"Firmware={version} " not in text:
         errors.append("Requested firmware version was not observed")
@@ -50,7 +53,8 @@ def summarize(text, duration, version, interval, minimum_frames, max_jitter=10,
     gaps = [b["gap"] for a, b in zip(frames, frames[1:]) if a["interval"] == b["interval"] == interval]
     if gaps and max(gaps) > interval + max_jitter:
         errors.append(f"A display frame missed its deadline by more than {max_jitter} ms")
-    if gaps and min(gaps)<interval-max_jitter:
+    # New quotes bypass the dial timer. Only old firmware had a minimum gap.
+    if not latest_only and gaps and min(gaps)<interval-max_jitter:
         errors.append(f"A display frame arrived more than {max_jitter} ms early")
     sources=sorted({f["source"] for f in frames if f["source"]})
     changes=sum(a["digits"]!=b["digits"] for a,b in zip(frames,frames[1:]))
@@ -63,7 +67,12 @@ def summarize(text, duration, version, interval, minimum_frames, max_jitter=10,
         errors.append(f"Whole-dollar movement ratio {motion:.3f} is below {minimum_motion}")
     # USB diagnostics round raw quotes to two decimals; allow that half cent.
     maximum_error=max((abs(f["digits"]-f["price"]) for f in frames),default=0)
-    if maximum_error>1.005:
+    if latest_only:
+        if any(not f["reported"] or f["estimated"] != "no" or f["cosmetic"] for f in frames):
+            errors.append("Expected reported digits and an unadjusted real quote on every frame")
+        if maximum_error > 0.505:
+            errors.append("Displayed digits differ from the nearest whole dollar")
+    elif maximum_error>1.005:
         errors.append("Displayed integer exceeded $1 from the selected real quote")
     return {
         "checked_at_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
@@ -78,6 +87,7 @@ def summarize(text, duration, version, interval, minimum_frames, max_jitter=10,
         "maximum_allowed_quote_age_ms":max_quote_age,
         "minimum_required_sources":minimum_sources,"minimum_required_motion_ratio":minimum_motion,
         "cosmetic_motion_frames":sum(f["cosmetic"] for f in frames),
+        "estimated_frames":sum(f["estimated"]=="yes" for f in frames),
         "maximum_display_rounding_error_usd":maximum_error,
         "max_frame_quote_age_ms": max((frame["quote_age"] for frame in frames), default=None),
         "stream_quote_counter": {"first": live_counts[0], "last": live_counts[-1]} if live_counts else None,

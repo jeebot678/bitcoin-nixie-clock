@@ -11,6 +11,24 @@ bounded, copied snapshots and queues commands, without touching display buses
 or calling the updater on the display's core. The main loop publishes every
 250 ms; the computer collects every 500 ms.
 
+## Checking price freshness in 1.0.39
+
+In `display_mode=price`, compare `market_price` with `display_quote` in the
+same snapshot. They should match, and `display_digits` should show the
+nearest whole dollar. `display_estimated` stays false and `estimated_frames`
+stays zero in production. `display_adjustment_usd` records rounding.
+
+The clock displays new validated quotes immediately at every dial setting.
+`refresh_ms` is the periodic refresh interval. Incoming quotes can make
+`last_frame_gap_ms` much shorter. Repeated dollars and returns to a previous
+price are normal. `display_quote_age_ms` keeps increasing through a quiet
+market or an outage, even while the timer rewrites the same price. Check
+`wifi`, `streams`, `stream_source_age_ms` and the book health masks to
+distinguish lost connectivity from a quiet market. The collector can skip
+intermediate frames because it samples more slowly than the display.
+
+## Telemetry fields
+
 `GET /telemetry` reports firmware/device identity, snapshot age, both calibrated
 millivolt readings and raw ADC counts, decoded and selected contacts, defaults,
 expected voltage centers, frequency/range, market/stream counters, quote age,
@@ -24,28 +42,29 @@ transfers, current/already-installed images and the post-activation retry limit.
 Version 1.0.16 adds active `http_kind`/`http_source`, `last_http_status`,
 `quote_request_pending`, `history_candles`, `history_saved_epoch`,
 `chart_columns_mask` and `chart_pixels` for diagnosing fetching versus drawing.
+In 1.0.39, `quote_request_pending` means a REST quote request is in flight.
 Version 1.0.18 adds `price_transitions`, `price_changes` and
 `multi_digit_changes`, counting every actual frame since the last frequency
-change or return from blanking. These expose true 100 ms cadence/motion without
-requiring the collector to sample each frame.
+change or return from blanking. Frame counts include periodic refreshes and
+immediate price updates.
 Version 1.0.20 adds `stream_source_mask`, `stream_source_quotes` and
 `stream_source_age_ms` in the source order from `PriceSources.h`. The mask
 identifies currently connected providers; the arrays count actual received BTC
 quotes and their receipt ages. An unseen provider has age `UINT32_MAX`.
-`stream_dropped`, `stream_rejected`, `stream_disconnects` and
-`stream_stack_remaining` distinguish queue overflow, rejected messages, feed
-failures and the lowest measured stream-task stack headroom. FX ticks do not
-increment BTC quote counts. Compare these counters with `price_changes` to
-separate incoming-data throughput from the display's selected refresh period.
+`stream_dropped` includes pending updates replaced by newer ones during a
+burst. Each stream holds one pending Bitcoin price and a separate FX update.
+`stream_rejected`, `stream_disconnects` and `stream_stack_remaining` report
+rejected messages, feed disconnects and the lowest measured stream-task
+stack headroom. FX ticks do not increment BTC quote counts.
 Version 1.0.21 adds `stream_slots`, identifying each worker's current source,
 connection phase and last stop reason, the source of that reason, HTTP/TLS
 code and age. `stream_source_failures` counts failures separately for every
 provider. Source 255 means none and reason age `UINT32_MAX` means no stop has
 been recorded. These fields distinguish exchange refusal, TLS failure,
 header/heartbeat timeouts, RAM waiting and deliberate HTTP/OTA reservations.
-Version 1.0.23 adds `display_quote_kind` (`last-trade` or `bbo-midpoint`),
-`chart_source` and `chart_quote_age_ms`. Book midpoint timestamps mark
-publication rather than execution. The chart source can differ from the
+`display_quote_kind` identifies `last-trade`, `bbo-midpoint` or
+`converted-bbo-midpoint`. `chart_source` and `chart_quote_age_ms` describe
+the chart feed. Book midpoint timestamps mark publication time. The chart source can differ from the
 displayed quote venue; premium display quotes do not alter a healthy
 canonical chart.
 The chart mask now contains every displayed candle column, including one-cell
@@ -106,7 +125,7 @@ both switches run from POS5 to POS1. See [the mapping](PCB_PIN_MAP.md).
 ## Triggering an update
 
 ```sh
-python3 tools/clock_link.py ota --expect 1.0.23 --wait 240
+python3 tools/clock_link.py ota --expect 1.0.39 --wait 240
 ```
 
 First publish and verify the signed newer release and `main` manifest. The tool
@@ -124,10 +143,11 @@ health-confirmed old version's check at most once every 30 seconds to recover
 from cached manifests and transient errors. It does not interrupt ongoing
 HTTP work or repeat checks during the expected new version's boot validation.
 
-`cadence-test` temporarily runs the normal live-price path at 500 ms for
-30 seconds, including when no switches are attached. `cadence_test=true`
-identifies the override; selected dial readings remain unchanged. It restores
-the frequency dial automatically, and `chart` cancels it immediately.
+`cadence-test` sets the periodic refresh to 500 ms for 30 seconds, including
+when no switches are attached. New quotes still bypass the timer.
+`cadence_test=true` identifies the override. Selected dial readings stay
+unchanged. The clock returns to the dial setting automatically. Use `chart`
+to end the override early.
 
 The browser provides the same voltage, chart, tube-test, cadence and update controls.
 POSTs require the token and reject unrelated browser origins. GETs need no

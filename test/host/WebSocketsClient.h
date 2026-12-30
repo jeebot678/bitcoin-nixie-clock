@@ -1,4 +1,5 @@
 #pragma once
+#include <deque>
 #include <functional>
 #include <string>
 #include <vector>
@@ -11,8 +12,17 @@ inline std::function<void(bool)>& socketLoopHook(){static std::function<void(boo
 class WebSocketsClient {
  protected:
   struct TlsErrorMock {int error=0;int lastError(char*,size_t){return error;}};
-  struct Client {int cCode=0,tlsError=0;uint32_t lastPing=0;bool pongReceived=false;unsigned pongTimeoutCount=0;TlsErrorMock tls;TlsErrorMock* ssl=&tls;} _client;
+  struct TcpMock {std::deque<std::string> frames;int available()const{return frames.empty()?0:1;}};
+  struct Client {int cCode=0,tlsError=0;uint32_t lastPing=0;bool pongReceived=false;unsigned pongTimeoutCount=0;TlsErrorMock tls;TlsErrorMock* ssl=&tls;TcpMock input;TcpMock* tcp=&input;} _client;
+  void handleClientData(){
+    if(!connected||!_client.tcp->available())return;
+    emit(WStype_TEXT,_client.tcp->frames.front());_client.tcp->frames.pop_front();
+    if(afterFrame)afterFrame();
+  }
  public:
+  std::function<void()> afterFrame;
+  void buffer(const std::string& frame){_client.tcp->frames.push_back(frame);}
+  bool isConnected()const{return connected;}
   std::function<void(WStype_t,uint8_t*,size_t)> callback;
   std::string host,url,protocol;std::vector<std::string> sent;
   const uint8_t* ca=nullptr;bool pending=false,connected=false;
@@ -27,6 +37,7 @@ class WebSocketsClient {
   void loop(){
     if(socketLoopHook())socketLoopHook()(pending);
     if(pending){pending=false;_client.cCode=101;emit(WStype_CONNECTED,"");if(connectedHook())connectedHook()();return;}
+    handleClientData();
     // Model the pinned library's ordering: ping first, then PONG timeout.
     if(connected&&ping){
       uint32_t elapsed=millis()-_client.lastPing;

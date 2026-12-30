@@ -11,8 +11,6 @@
 #include "CandleStore.h"
 #include <sys/time.h>
 #include "LivePrice.h"
-#include "QuoteBook.h"
-#include "DisplayMotion.h"
 #include "DeviceTelemetry.h"
 #include "NetworkMemory.h"
 #ifdef BTC_SKIT_DEMO
@@ -29,8 +27,23 @@ btc::Dial refreshDial(0),timelineDial;
 btc::Rotation rotation;
 btc::FxRate fx;
 btc::PriceGuard guard;
-btc::QuoteBook quotes;
-btc::QuoteSequence priceSequence;
+// The main loop owns the only display candidate. PriceGuard holds its USD
+// value. Stream workers can replace pending inputs, never write the tubes.
+struct QuoteOrder {
+  uint64_t publishedMs=0;
+  uint32_t receivedAt=0,sequence=0;
+  bool stream=false;
+  bool olderThan(const QuoteOrder& other) const {
+    if(publishedMs!=other.publishedMs)return publishedMs<other.publishedMs;
+    // A REST snapshot cannot displace an equally dated stream observation.
+    if(stream!=other.stream)return !stream;
+    if(receivedAt!=other.receivedAt)return !btc::due(receivedAt,other.receivedAt);
+    return stream&&!btc::due(sequence,other.sequence);
+  }
+};
+QuoteOrder latest;
+bool pricePending=false;
+uint32_t acceptedAtDispatch=0,previousDistinctDigits=0;
 btc::CandleSeries candleSeries[5];
 btc::CandleScale candleScales[5];
 CandleStore candleStore;
@@ -46,8 +59,6 @@ uint32_t streamWarmupUntil=0,firstQuoteFallbackAt=0;
 uint32_t initialOtaGraceUntil=0;
 bool showingSetup=false;
 bool needConfirmation=true,logNixies=false;
-bool needDifferentQuote=false;
-uint32_t differentQuoteSince=0;
 uint8_t httpKind=255,httpSource=255;
 int lastHttpStatus=0;
 uint32_t chartColumns=0;
@@ -71,7 +82,7 @@ uint16_t frequencyMv=0,rangeMv=0,frequencyRaw=0,rangeRaw=0;
 int frequencyDecoded=-1,rangeDecoded=-1;
 bool forceOtaPending=false,matrixDiagnostics=false;
 uint8_t diagnosticPage=0;
-uint32_t nextQuoteAt=0,nextDialsAt=0,nextDrawAt=0,lastPriceEpoch=0,lastQuoteReceived=0;
+uint32_t nextQuoteAt=0,nextDialsAt=0,nextDrawAt=0;
 uint32_t nextHistoryAt[5]={},historyErrors[5]={};
 uint8_t historySource[5]={2,2,2,2,2}; // Bounded Bitstamp pages preserve primary TLS.
 uint32_t bootPressedAt=0,testEndsAt=0,tubeTestEndsAt=0;
@@ -147,7 +158,7 @@ void publishTelemetry(uint32_t now) {
   s.resetReason=uint8_t(esp_reset_reason());
 #endif
   s.dataHeap=network_memory::freeBytes();s.dataBlock=network_memory::largestBlock();s.httpStack=market::stackRemaining();
-  s.httpKind=inflight?httpKind:255;s.httpSource=httpSource;s.httpStatus=lastHttpStatus;s.quoteRequested=needDifferentQuote;
+  s.httpKind=inflight?httpKind:255;s.httpSource=httpSource;s.httpStatus=lastHttpStatus;s.quoteRequested=inflight&&httpKind==uint8_t(market::Kind::Quote);
   s.chartColumns=chartColumns;s.chartPixels=chartPixels;s.historyCandles=candleSeries[timelineDial.stable].count(timelineDial.stable,chartNowMs());s.historySavedAt=uint32_t(candleSavedTime[timelineDial.stable]/1000);
   s.axisLow=candleScales[timelineDial.stable].low;s.axisStep=candleScales[timelineDial.stable].step;
   s.online=wifi.online();s.portal=wifi.portalActive();s.clock=time(nullptr)>=config::kMinimumEpoch;
@@ -163,7 +174,7 @@ void publishTelemetry(uint32_t now) {
   s.streamStack=liveState.stackFreeBytes;
   for(unsigned source=0;source<btc::kSourceCount;++source){s.sourceQuotes[source]=liveState.quoteCounts[source];s.sourceAges[source]=liveState.quoteAges[source];s.sourceFailures[source]=liveState.failures[source];}
   for(unsigned i=0;i<2;++i)s.streamSlots[i]=liveState.slots[i];
-  s.accepted=acceptedQuotes;s.frames=nixieFrames;s.quoteAge=now-lastQuoteReceived;s.frameAge=now-lastNixieAt;
+  s.accepted=acceptedQuotes;s.frames=nixieFrames;s.quoteAge=now-latest.receivedAt;s.frameAge=now-lastNixieAt;
   s.frameGap=lastFrameGap;s.nextFrame=uint32_t(std::max<int32_t>(0,int32_t(nextNixieAt-now)));
   s.minimumGap=minimumFrameGap;s.maximumGap=maximumFrameGap;
   s.transitions=priceTransitions;s.priceChanges=priceChanges;s.multiChanges=multiDigitChanges;
@@ -182,14 +193,14 @@ void diagnostics(uint32_t now) {
   Serial.printf("Firmware=%s Wi-Fi=%s portal=%s setup=%s clock=%s heap=%u largest=%u refresh=%lu window=%s price=%.2f stale=%s fx=%.6f fxFresh=%s history=%u\n",
     ota_config::kVersion,wifi.online()?"connected":"offline",wifi.portalActive()?"on":"off",btc::setupStateName(wifi.setupState()),time(nullptr)>=config::kMinimumEpoch?"synced":"waiting",
     ESP.getFreeHeap(),ESP.getMaxAllocHeap(),(unsigned long)config::kRefreshMs[refreshDial.stable],config::kWindowNames[timelineDial.stable],guard.price,
-    !guard.price||uint32_t(now-lastQuoteReceived)>btc::staleAfterMs(config::kRefreshMs[refreshDial.stable])?"yes":"no",fx.usd,fx.fresh(now)?"yes":"no",candleSeries[timelineDial.stable].count(timelineDial.stable,chartNowMs()));
+    !guard.price||uint32_t(now-latest.receivedAt)>btc::staleAfterMs(config::kRefreshMs[refreshDial.stable])?"yes":"no",fx.usd,fx.fresh(now)?"yes":"no",candleSeries[timelineDial.stable].count(timelineDial.stable,chartNowMs()));
   Serial.printf("  History storage=%s savedEpoch=%lu dirty=%s\n",candleStore.ready()?"ready":"unavailable",(unsigned long)uint32_t(candleSavedTime[timelineDial.stable]/1000),candleDirty[timelineDial.stable]?"yes":"no");
   for (uint8_t window=0;window<5;++window) Serial.printf("  Cache %s: %u candles, savedEpoch=%lu\n",config::kWindowNames[window],candleSeries[window].count(window,chartNowMs()),(unsigned long)uint32_t(candleSavedTime[window]/1000));
   for (size_t i=0;i<btc::kSourceCount;++i)
     Serial.printf("  %s failures=%u cooldown=%ld ms\n",btc::kSources[i].name,rotation.states[i].failures,(long)std::max<int32_t>(0,int32_t(rotation.states[i].availableAt-now)));
   auto stream=live::status();
   Serial.printf("  Nixie frames=%lu shown=%.2f latestQuoteAge=%lu ms nextFrame=%ld ms; frequencyDial=%s position=%d; stream=%s quotes=%lu accepted=%lu streamStackMin=%lu B\n",
-    (unsigned long)nixieFrames,shownPrice,(unsigned long)uint32_t(now-lastQuoteReceived),(long)std::max<int32_t>(0,int32_t(nextNixieAt-now)),
+    (unsigned long)nixieFrames,shownPrice,(unsigned long)uint32_t(now-latest.receivedAt),(long)std::max<int32_t>(0,int32_t(nextNixieAt-now)),
     refreshDial.initialized?"stable":"unconfirmed",refreshDial.stable+1,stream.connected?"connected":"offline",(unsigned long)stream.quotes,(unsigned long)acceptedQuotes,(unsigned long)stream.stackFreeBytes);
   Serial.printf("  Live connections=%u; displayed source=%s quoteAge=%lu ms digits=%06lu confirmed=%s\n",stream.connections,btc::kSources[shownSource].name,(unsigned long)uint32_t(now-shownQuoteReceived),(unsigned long)shownDigits,guard.confirmed()?"yes":"no");
 }
@@ -231,59 +242,73 @@ void serialCommands(uint32_t now) {
     bootPressedAt=0;bootHandled=false;
   }
 }
-void acceptQuote(const btc::Quote& quote,uint8_t source,uint32_t receivedAt,uint32_t epoch,uint32_t now) {
+void acceptQuote(const btc::Quote& quote,uint8_t source,uint32_t receivedAt,uint32_t epoch,uint32_t now,
+                 const live::Tick* streamTick=nullptr) {
   if (source>=btc::kSourceCount) return;
   double price;
-  if (!fx.normalize(quote.price,btc::kSources[source].usdt,now,price)) {
-    if(quote.kind==btc::QuoteKind::BboMidpoint||quote.kind==btc::QuoteKind::ConvertedBboMidpoint)quotes.invalidateCurrentBook(source,quote.kind);
+  if (!fx.normalize(quote.price,btc::kSources[source].usdt,now,price)||price>=999999.5) {
     nextQuoteAt=now+500;return;
   }
-  if (guard.accept(price,source,now)) {
-    lastPriceEpoch=quote.timestamp?quote.timestamp:epoch;
-    lastQuoteReceived=receivedAt;++acceptedQuotes;needConfirmation=!guard.confirmed();
-    if (needConfirmation) nextQuoteAt=now; // Confirmation never waits for a slow display dial.
+  QuoteOrder incoming;
+  incoming.publishedMs=quote.timestampMs?quote.timestampMs:uint64_t(quote.timestamp?quote.timestamp:epoch)*1000;
+  incoming.receivedAt=receivedAt;
+  incoming.stream=streamTick!=nullptr;
+  if(streamTick)incoming.sequence=streamTick->sequence;
+  // Some REST endpoints give only a snapshot, with no exchange timestamp.
+  // A request started before a live update cannot date itself on completion
+  // and overwrite that update. A late independent feed can still confirm it.
+  const bool superseded=!streamTick&&!quote.timestamp&&
+    (acceptedAtDispatch!=acceptedQuotes||(liveReady&&live::fresh(now)));
+  if (guard.price&&(superseded||incoming.olderThan(latest))) {
+    bool confirmed=guard.confirmed();
+    if(!guard.corroborate(price,source,now))return;
+    if(!confirmed&&guard.confirmed())needConfirmation=false;
+    if(!streamTick||source==lastAcceptedSource)return;
+    // An independent canonical venue may trail the display by milliseconds.
+    // Its dated observations still belong in OHLC, never in the display.
+  } else if (guard.accept(price,source,now)) {
+    latest=incoming;pricePending=true;++acceptedQuotes;needConfirmation=!guard.confirmed();
+    if (needConfirmation) nextQuoteAt=now;
     lastAcceptedSource=source;lastAcceptedKind=quote.kind;
-    quotes.put(price,source,receivedAt,lastPriceEpoch,quote.kind);
-    if(quote.kind==btc::QuoteKind::ConvertedBboMidpoint)return; // Additional USD display quote, never a canonical chart observation.
-    // Keep one venue's chart observations consistent. The tubes may select
-    // other genuine quotes, including book midpoints with a venue premium.
-    uint16_t providers=liveReady?live::status().providers:0;
-    unsigned rank=source==0?0:source==1?1:2;
-    unsigned currentRank=chartSource==0?0:chartSource==1?1:2;
-    uint32_t chartAge=now-chartQuoteReceived;
-    bool chartAlive=chartSource<btc::kSourceCount&&(chartAge<=5000||
-      (chartAge<=30000&&((providers&(1U<<chartSource))||quote.kind==btc::QuoteKind::BboMidpoint)));
-    if(source!=chartSource&&chartAlive&&rank>=currentRank)return;
-    bool sameConnected=source==chartSource&&(providers&(1U<<source));
-    chartSource=source;chartQuoteReceived=receivedAt;
-    uint64_t stampMs=quote.timestampMs?quote.timestampMs:uint64_t(lastPriceEpoch)*1000;
-    uint64_t utcMs=chartNowMs();
-    uint32_t gapLimit=sameConnected?30000:5000;
-    if(!chartContinuousSince||uint32_t(now-lastChartTickAt)>gapLimit){chartContinuousSince=std::min(stampMs,utcMs);for(auto& filled:candleBackfilled)filled=false;}
-    lastChartTickAt=now;
-    for(unsigned w=0;w<5;++w){
-      if(candleSeries[w].add(stampMs,price,w,utcMs))markCandleDirty(w,now);
-      uint32_t latest=candleSeries[w].latestCloseCents(w);
-      if(latest)candleReferencePrice[w]=latest;
-      else if(price<=UINT32_MAX/100.0)candleReferencePrice[w]=uint32_t(std::llround(price*100));
-    }
-    nextDrawAt=now;
   } else {
-    if(quote.kind==btc::QuoteKind::BboMidpoint||quote.kind==btc::QuoteKind::ConvertedBboMidpoint)quotes.invalidateCurrentBook(source,quote.kind);
-    needConfirmation=true;nextQuoteAt=now;
+    needConfirmation=true;nextQuoteAt=now;return;
   }
+  if(quote.kind==btc::QuoteKind::ConvertedBboMidpoint)return; // Additional USD display quote, never a canonical chart observation.
+  // Keep one venue's chart observations consistent. The tubes may show
+  // other genuine quotes, including book midpoints with a venue premium.
+  uint16_t providers=liveReady?live::status().providers:0;
+  unsigned rank=source==0?0:source==1?1:2;
+  unsigned currentRank=chartSource==0?0:chartSource==1?1:2;
+  uint32_t chartAge=now-chartQuoteReceived;
+  bool chartAlive=chartSource<btc::kSourceCount&&(chartAge<=5000||
+    (chartAge<=30000&&((providers&(1U<<chartSource))||quote.kind==btc::QuoteKind::BboMidpoint)));
+  if(source!=chartSource&&chartAlive&&rank>=currentRank)return;
+  bool sameConnected=source==chartSource&&(providers&(1U<<source));
+  chartSource=source;chartQuoteReceived=receivedAt;
+  uint64_t stampMs=incoming.publishedMs;
+  uint64_t utcMs=chartNowMs();
+  uint32_t gapLimit=sameConnected?30000:5000;
+  if(!chartContinuousSince||uint32_t(now-lastChartTickAt)>gapLimit){chartContinuousSince=std::min(stampMs,utcMs);for(auto& filled:candleBackfilled)filled=false;}
+  lastChartTickAt=now;
+  for(unsigned w=0;w<5;++w){
+    if(candleSeries[w].add(stampMs,price,w,utcMs))markCandleDirty(w,now);
+    uint32_t close=candleSeries[w].latestCloseCents(w);
+    if(close)candleReferencePrice[w]=close;
+    else if(price<=UINT32_MAX/100.0)candleReferencePrice[w]=uint32_t(std::llround(price*100));
+  }
+  nextDrawAt=now;
 }
 void processLive(uint32_t now) {
-  live::Tick tick;uint32_t started=millis();
-  for(unsigned i=0;i<32&&live::receive(tick);++i){
+  // Two streams, each with a single BTC and FX mailbox. Bound work even
+  // if a producer refills a mailbox while this pass is running.
+  live::Tick tick;
+  for(unsigned i=0;i<4&&live::receive(tick);++i){
     now=millis();
     bool valid=tick.source<btc::kSourceCount&&wifi.online()&&uint32_t(now-tick.receivedAt)<=5000&&btc::freshTimestamp(tick.quote.timestamp,uint32_t(time(nullptr)));
     if(valid){
       if(tick.source==1&&std::isfinite(tick.fx)&&tick.fx>=0.5&&tick.fx<=1.5&&!tick.quote.price){fx.usd=tick.fx;fx.receivedAt=tick.receivedAt;}
-      else if(!tick.fx)acceptQuote(tick.quote,tick.source,tick.receivedAt,tick.quote.timestamp,now);
+      else if(!tick.fx)acceptQuote(tick.quote,tick.source,tick.receivedAt,tick.quote.timestamp,now,&tick);
     }
-    else if(tick.quote.kind==btc::QuoteKind::BboMidpoint||tick.quote.kind==btc::QuoteKind::ConvertedBboMidpoint)quotes.invalidateCurrentBook(tick.source,tick.quote.kind);
-    if(i>=1&&uint32_t(millis()-started)>=4)break; // Drain bursts without delaying the tube timer.
   }
   live::allowUsdt(fx.fresh(millis()));
 }
@@ -295,42 +320,41 @@ void refreshNixies(uint32_t now) {
   }
   tubeTestEndsAt=0;
   if (!guard.price) {display::setupZero(now);shownPrice=0;return;}
-  const auto liveState=liveReady?live::status():live::Status{};
-  const uint16_t currentBooks=liveState.currentBooks,currentConvertedBooks=liveState.currentConvertedBooks;
-  const bool stale=uint32_t(now-lastQuoteReceived)>btc::staleAfterMs(refreshPeriod());
-  if (!shownPrice || btc::due(now,nextNixieAt)) {
-    const bool firstFrame=!shownPrice;
-    const uint32_t previousDigits=shownDigits;
-    const uint32_t period=refreshPeriod();
-    btc::DisplayQuote selected{guard.price,lastQuoteReceived,lastPriceEpoch,lastAcceptedSource,lastAcceptedKind};
-    const uint32_t entropy=esp_random();
-    bool selectedQuote=wifi.online()&&quotes.choose(now,firstFrame?0:shownDigits,shownSource,guard.price,fx.fresh(now),selected,currentBooks,&priceSequence,entropy,currentConvertedBooks);
-    uint32_t digits=uint32_t(std::floor(selected.price+0.5));
-    bool previousNeedDifferent=needDifferentQuote;
-    // Motion must not make an unchanged real market quote look like new data
-    // to the fetch scheduler. Its diversity/backoff policy remains independent.
-    needDifferentQuote=!firstFrame&&(!selectedQuote||digits==uint32_t(std::floor(shownPrice+0.5))||priceSequence.reverses(digits));
-    if(!needDifferentQuote)differentQuoteSince=0;
-    else if(!previousNeedDifferent)differentQuoteSince=now;
-    const bool genuine=selectedQuote||(wifi.online()&&!stale&&
-      (!btc::kSources[lastAcceptedSource].usdt||fx.fresh(now)));
-    displayEstimated=!genuine||(!firstFrame&&digits==previousDigits)||priceSequence.reverses(digits);
-    if(displayEstimated){digits=btc::DisplayMotion::choose(selected.price,previousDigits,priceSequence,entropy);++estimatedFrames;}
-    shownDigits=digits;
-    bool reversal=priceSequence.reverses(digits);
-    priceSequence.record(digits);
-    shownQuoteKind=selected.kind;
-    display::price(double(shownDigits),true);shownPrice=selected.price;shownSource=selected.source;shownQuoteReceived=selected.receivedAt;shownQuoteTimestamp=selected.timestamp;++nixieFrames;
-    lastFrameGap=now-lastNixieAt;
-    if(lastFramePeriod!=period||firstFrame){minimumFrameGap=maximumFrameGap=0;lastFramePeriod=period;priceTransitions=priceChanges=multiDigitChanges=priceReversals=selectionHolds=0;}
-    else {++priceTransitions;priceChanges+=shownDigits!=previousDigits;multiDigitChanges+=btc::QuoteBook::changedDigits(previousDigits,shownDigits)>=2;priceReversals+=reversal;selectionHolds+=shownDigits==previousDigits;if(!minimumFrameGap||lastFrameGap<minimumFrameGap)minimumFrameGap=lastFrameGap;if(lastFrameGap>maximumFrameGap)maximumFrameGap=lastFrameGap;}
-    if (logNixies || nixieFrames==1) Serial.printf("Nixie frame at %lu ms: %.2f interval=%lu ms gap=%lu ms quoteAge=%lu ms source=%s digits=%lu estimated=%s\n",(unsigned long)now,shownPrice,
-      (unsigned long)period,(unsigned long)uint32_t(now-lastNixieAt),(unsigned long)uint32_t(now-shownQuoteReceived),btc::kSources[shownSource].name,(unsigned long)shownDigits,displayEstimated?"yes":"no");
-    lastNixieAt=now;
-    // Preserve the timer phase through normal loop jitter. If work delays a
-    // frame, send the latest value once and skip expired deadlines.
-    nextNixieAt=firstFrame?now+period:nextNixieAt+(uint32_t(now-nextNixieAt)/period+1)*period;
+  const bool firstFrame=!shownPrice;
+  const bool scheduled=btc::due(now,nextNixieAt);
+  if(!firstFrame&&!pricePending&&!scheduled)return;
+
+  const uint32_t previousDigits=shownDigits,period=refreshPeriod();
+  shownPrice=guard.price;shownSource=lastAcceptedSource;shownQuoteKind=lastAcceptedKind;
+  shownQuoteReceived=latest.receivedAt;shownQuoteTimestamp=uint32_t(latest.publishedMs/1000);
+  shownDigits=uint32_t(std::floor(shownPrice+0.5));
+  display::price(shownPrice,true);
+  pricePending=false;++nixieFrames;
+  lastFrameGap=now-lastNixieAt;
+  if(lastFramePeriod!=period||firstFrame){
+    minimumFrameGap=maximumFrameGap=previousDistinctDigits=0;lastFramePeriod=period;
+    priceTransitions=priceChanges=multiDigitChanges=priceReversals=selectionHolds=0;
+  } else {
+    ++priceTransitions;
+    if(shownDigits!=previousDigits){
+      ++priceChanges;
+      unsigned changed=0;
+      for(uint32_t a=shownDigits,b=previousDigits;a||b;a/=10,b/=10)changed+=a%10!=b%10;
+      multiDigitChanges+=changed>=2;
+      priceReversals+=previousDistinctDigits&&shownDigits==previousDistinctDigits;
+      previousDistinctDigits=previousDigits;
+    } else ++selectionHolds;
+    if(!minimumFrameGap||lastFrameGap<minimumFrameGap)minimumFrameGap=lastFrameGap;
+    if(lastFrameGap>maximumFrameGap)maximumFrameGap=lastFrameGap;
   }
+  // Optional UART diagnostics must never back up the price display.
+  if ((logNixies || nixieFrames==1)&&Serial.availableForWrite()>=160) Serial.printf("Nixie frame at %lu ms: %.2f interval=%lu ms gap=%lu ms quoteAge=%lu ms source=%s digits=%lu estimated=no\n",(unsigned long)now,shownPrice,
+    (unsigned long)period,(unsigned long)lastFrameGap,(unsigned long)uint32_t(now-shownQuoteReceived),btc::kSources[shownSource].name,(unsigned long)shownDigits);
+  lastNixieAt=now;
+  // Live writes bypass the timer. Quiet periods reassert the same real
+  // number on the dial schedule, skipping any missed deadlines in one step.
+  if(firstFrame)nextNixieAt=now+period;
+  else if(scheduled)nextNixieAt+=(uint32_t(now-nextNixieAt)/period+1)*period;
 }
 void processResult(uint32_t now) {
   market::ResultLease lease;
@@ -378,7 +402,7 @@ void processResult(uint32_t now) {
       // Merge into each retained cache, including ranges not currently selected.
       for(unsigned w=0;w<5;++w)if(result.candleAttemptMask&(1U<<w)){
         if(candleSeries[w].merge(result.candles[w],w,utcMs))markCandleDirty(w,now);
-        uint32_t latest=candleSeries[w].latestCloseCents(w);if(latest)candleReferencePrice[w]=latest;
+        uint32_t close=candleSeries[w].latestCloseCents(w);if(close)candleReferencePrice[w]=close;
         historyErrors[w]=0;nextHistoryAt[w]=now+config::kHistoryRefreshMs[w];historySource[w]=2;
         if(candleScales[w].update(candleSeries[w],w,utcMs))markCandleDirty(w,now);
       }
@@ -390,7 +414,9 @@ void processResult(uint32_t now) {
     return; // Close-only legacy responses never fabricate candle highs/lows.
   } else {
     if (source==1 && result.quote.usdtUsd>=0.5 && result.quote.usdtUsd<=1.5) { fx.usd=result.quote.usdtUsd; fx.receivedAt=result.receivedAt; }
-    if (result.request.kind==market::Kind::Fx && guard.price) return;
+    // Kraken's REST conversion request also contains a real BTC/USD ticker.
+    // During an outage it may be the only current quote between history jobs.
+    if (result.request.kind==market::Kind::Fx && guard.price && live::fresh(now)) return;
     acceptQuote(result.quote,uint8_t(source),result.receivedAt,result.epoch,now);
     if (needConfirmation) Serial.println("Price awaiting an independent confirmation");
     else Serial.printf("%s: BTC/USD %.2f%s\n",btc::kSources[source].name,guard.price,btc::kSources[source].usdt?" (converted from USDT)":"");
@@ -398,6 +424,7 @@ void processResult(uint32_t now) {
 }
 bool dispatch(market::Kind kind,uint8_t source,uint8_t window,uint32_t now,uint32_t epoch,uint32_t start=0) {
   if (!market::send({kind,source,window,epoch,start})) return false;
+  acceptedAtDispatch=acceptedQuotes;
   live::httpBusy(true);
   httpKind=uint8_t(kind);httpSource=source;
   rotation.started(source,now); inflight=true; return true;
@@ -451,9 +478,7 @@ void schedule(uint32_t now) {
   if (!live::fresh(now) && (!fx.fresh(now) || uint32_t(now-fx.receivedAt)>=config::kFxRefreshMs) && btc::due(now,rotation.states[1].availableAt)) {
     if (dispatch(market::Kind::Fx,1,window,now,epoch)) return;
   }
-  // Healthy streams already deliver actual market data. Display estimates
-  // supply visual motion when those real prices repeat; identical prices
-  // must not cause REST handshakes to reclaim a second feed's TLS allocation.
+  // Unchanged prices on a healthy stream do not require REST traffic.
   bool liveFresh=live::fresh(now);
   if (btc::due(now,nextQuoteAt) && (needConfirmation || !liveFresh)) {
     int source=rotation.choose(now,fx.fresh(now));

@@ -17,7 +17,7 @@ namespace {
 constexpr uint8_t providers[]={0,4,1,5,2,3};
 constexpr unsigned providerCount=sizeof(providers)/sizeof(providers[0]);
 constexpr unsigned slotCount=2;
-constexpr unsigned tickDepth=16;
+std::atomic<uint32_t> priceSequence{0};
 std::atomic<bool> pauseRequested{false},busy{false},primaryReserved{false},secondaryReserved{false},usdtAllowed{false};
 std::atomic<uint8_t> owners[btc::kSourceCount];
 std::atomic<uint8_t> recoveryOwner{0};
@@ -33,9 +33,14 @@ class StreamSocket : public WebSocketsClient {
 #endif
   }
   void armHeartbeat(uint32_t now){_client.lastPing=now;_client.pongReceived=true;_client.pongTimeoutCount=0;}
+  bool readBufferedFrame(){
+    if(!isConnected()||!_client.tcp||_client.tcp->available()<=0)return false;
+    handleClientData(); // Never enters the library's reconnect path.
+    return true;
+  }
 };
 struct Slot {
-  QueueHandle_t ticks=nullptr;
+  QueueHandle_t ticks=nullptr,fxTicks=nullptr;
   std::atomic<bool> paused{true},connected{false},bookValid{false},convertedBookValid{false};
   std::atomic<uint32_t> quotes{0},receivedAt{0},stackFreeBytes{0},dropped{0},rejected{0},disconnects{0};
   std::atomic<uint32_t> sourceQuotes[btc::kSourceCount],sourceReceived[btc::kSourceCount];
@@ -80,13 +85,22 @@ struct Slot {
     reasonSource=source.load();diagnosticStatus=int16_t(code);diagnosticTls=tls;reasonAt=now;reason=cause;
   }
   void enqueue(live::Tick& tick,uint32_t now,bool price=true) {
+    // Data buffered in TCP is not necessarily current when it is parsed.
+    // Reject delayed trades before they can renew the feed's freshness.
+    if(price&&tick.quote.kind==btc::QuoteKind::LastTrade&&
+       !btc::freshTimestamp(tick.quote.timestamp,uint32_t(time(nullptr)),5)){++rejected;return;}
     tick.source=source;tick.receivedAt=now;
-    // Retain actual burst prices for the display selector and OHLC builder.
-    // When full, discard the oldest tick instead of blocking network reads.
-    if(xQueueSend(ticks,&tick,0)!=pdTRUE){
-      live::Tick oldest;xQueueReceive(ticks,&oldest,0);++dropped;
-      if(xQueueSend(ticks,&tick,0)!=pdTRUE)return;
+    // Each mailbox has exactly one producer. The main loop can only remove
+    // the pending tick between peek and overwrite, never publish a newer one.
+    // A separate FX mailbox keeps BTC bursts from displacing the USD rate.
+    QueueHandle_t mailbox=price?ticks:fxTicks;
+    live::Tick pending;
+    if(xQueuePeek(mailbox,&pending,0)==pdTRUE){
+      if(tick.quote.timestampMs<pending.quote.timestampMs){++rejected;return;}
+      ++dropped;
     }
+    if(price)tick.sequence=++priceSequence;
+    xQueueOverwrite(mailbox,&tick);
     if(price){receivedAt=lastValidQuoteAt=now;++quotes;++sourceQuotes[source];sourceReceived[source]=now;}
     cooldown[source].failures=0;
   }
@@ -197,11 +211,13 @@ struct Slot {
       }
     } else if (type==WStype_PONG) lastMessageAt=now;
   }
+  bool pauseNeeded() const {
+    return pauseRequested || (index==1 && secondaryReserved) || (index==0 && primaryReserved);
+  }
   void step() {
     if (!ticks) return;
     uint32_t now=millis();paused=false;
-    if (pauseRequested || (index==1 && secondaryReserved) || (index==0 && primaryReserved) ||
-        WiFi.status()!=WL_CONNECTED || time(nullptr)<config::kMinimumEpoch) {
+    if (pauseNeeded() || WiFi.status()!=WL_CONNECTED || time(nullptr)<config::kMinimumEpoch) {
       if(socket)record(pauseRequested?live::Reason::Pause:WiFi.status()!=WL_CONNECTED?live::Reason::Wifi:
         time(nullptr)<config::kMinimumEpoch?live::Reason::Clock:live::Reason::Reservation,now);
       close();paused=true;phase=live::Phase::Paused;return;
@@ -264,7 +280,15 @@ struct Slot {
       // before the next loop deletes it, then release the gate for the peer.
       int tls=socket->tlsError();
       if(!connected&&tls<0){failed=true;record(live::Reason::Tls,millis(),socket->httpStatus(),tls);}
-    } else socket->loop();
+    } else {
+      // WebSockets 2.7.3 reads one frame per loop. Process a short burst
+      // before the worker sleeps, yielding between bursts even under load.
+      uint32_t started=millis();
+      socket->loop();
+      for(unsigned count=1;count<8&&connected&&!failed&&!pauseNeeded()&&uint32_t(millis()-started)<3;++count){
+        if(!socket->readBufferedFrame())break;
+      }
+    }
     now=millis();
     if (failed || uint32_t(now-lastMessageAt)>35000 || (uint32_t(now-lastValidQuoteAt)>120000&&!currentBook(now)&&!currentConvertedBook(now)) ||
         (!connected && uint32_t(now-openedAt)>25000)) {
@@ -310,17 +334,21 @@ bool begin() {
   unsigned started=0;
   for (unsigned i=0;i<slotCount;++i) {
     auto& slot=slots[i];slot.index=i;slot.nextProvider=i;
-    slot.ticks=xQueueCreate(tickDepth,sizeof(Tick));
+    slot.ticks=xQueueCreate(1,sizeof(Tick));
     if (!slot.ticks) continue;
+    slot.fxTicks=xQueueCreate(1,sizeof(Tick));
+    if (!slot.fxTicks) {vQueueDelete(slot.ticks);slot.ticks=nullptr;continue;}
     // A separate worker lets established feeds receive while another opens.
     // Crypto shares IDLE0's priority; it cannot starve the watchdog's idle task.
     // Measured peak usage is about 5.2 KiB; 9 KiB retains >3 KiB headroom.
     if (xTaskCreatePinnedToCore(worker,i?"btc-stream-1":"btc-stream-0",9216,&slot,0,nullptr,0)==pdPASS) ++started;
-    else {vQueueDelete(slot.ticks);slot.ticks=nullptr;}
+    else {vQueueDelete(slot.fxTicks);vQueueDelete(slot.ticks);slot.fxTicks=slot.ticks=nullptr;}
   }
   return started>0;
 }
 bool receive(Tick& tick) {
+  // Apply pending conversion rates before normalizing any USDT prices.
+  for(auto& slot:slots)if(slot.fxTicks&&xQueueReceive(slot.fxTicks,&tick,0)==pdTRUE)return true;
   static unsigned next=0;
   for (unsigned i=0;i<slotCount;++i) {
     auto& slot=slots[(next+i)%slotCount];

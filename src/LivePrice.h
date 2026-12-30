@@ -2,7 +2,12 @@
 #include "StreamParsers.h"
 
 namespace live {
-struct Tick { btc::Quote quote; uint32_t receivedAt=0; uint8_t source=0; double fx=0; };
+struct Tick {
+  btc::Quote quote;
+  uint32_t receivedAt=0,sequence=0; // Global price arrival order for same-millisecond ties.
+  uint8_t source=0;
+  double fx=0;
+};
 enum class Phase:uint8_t {Paused,WaitHttp,WaitMemory,WaitTls,Handshake,Online,Backoff};
 enum class Reason:uint8_t {None,Transport,HeaderTimeout,Http,Protocol,PongTimeout,WriteFailure,ServerReconnect,SubscriptionError,NoMessages,NoQuotes,HandshakeDeadline,Tls,Reservation,Pause,Wifi,Clock,FxExpired,PreferredRecovery};
 inline const char* phaseName(Phase phase){

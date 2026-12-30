@@ -55,10 +55,14 @@ inline uint64_t isoTimestampMs(const char* value){
   unsigned fraction=0;if(value[19]=='.'){const char* p=value+20;for(unsigned i=0;i<3;++i){fraction*=10;if(*p>='0'&&*p<='9')fraction+=unsigned(*p++-'0');}}
   return uint64_t(seconds)*1000+fraction;
 }
-inline uint32_t numericTimestamp(JsonVariantConst value, bool millis = false) {
+inline uint32_t numericTimestamp(JsonVariantConst value, uint64_t* milliseconds = nullptr) {
   double result;
   if (!number(value, result) || result < 0 || floor(result) != result) return 0;
-  if (millis) result = floor(result / 1000);
+  if (milliseconds) {
+    if (result < uint64_t(config::kMinimumEpoch)*1000 || result >= (uint64_t(UINT32_MAX)+1)*1000) return 0;
+    *milliseconds=uint64_t(result);
+    return uint32_t(*milliseconds/1000);
+  }
   return result >= config::kMinimumEpoch && result <= UINT32_MAX ? uint32_t(result) : 0;
 }
 inline uint32_t httpDate(const char* value) {
@@ -100,16 +104,16 @@ inline bool parseQuote(Provider provider, JsonVariantConst root, uint32_t now, Q
       value = root["price"]; break;
     case Provider::Okx:
       if (!equals(root["code"],"0") || root["data"].size() != 1 || !equals(root["data"][0]["instId"],"BTC-USDT") || !equals(root["data"][0]["instType"],"SPOT")) return false;
-      value = root["data"][0]["last"]; quote.timestamp = numericTimestamp(root["data"][0]["ts"],true); hasTimestamp = true; break;
+      value = root["data"][0]["last"]; quote.timestamp = numericTimestamp(root["data"][0]["ts"],&quote.timestampMs); hasTimestamp = true; break;
     case Provider::Kucoin:
       if (!equals(root["code"],"200000")) return false;
-      value = root["data"]["price"]; quote.timestamp = numericTimestamp(root["data"]["time"],true); hasTimestamp = true; break;
+      value = root["data"]["price"]; quote.timestamp = numericTimestamp(root["data"]["time"],&quote.timestampMs); hasTimestamp = true; break;
     case Provider::Gate:
       if (root.size() != 1 || !equals(root[0]["currency_pair"],"BTC_USDT")) return false;
       value = root[0]["last"]; break;
     case Provider::Bitget:
       if (!equals(root["code"],"00000") || root["data"].size() != 1 || !equals(root["data"][0]["symbol"],"BTCUSDT")) return false;
-      value = root["data"][0]["lastPr"]; quote.timestamp = numericTimestamp(root["data"][0]["ts"],true); hasTimestamp = true; break;
+      value = root["data"][0]["lastPr"]; quote.timestamp = numericTimestamp(root["data"][0]["ts"],&quote.timestampMs); hasTimestamp = true; break;
   }
   if(!quote.timestampMs&&quote.timestamp)quote.timestampMs=uint64_t(quote.timestamp)*1000;
   return number(value, quote.price) && validPrice(quote.price) && (!hasTimestamp || freshTimestamp(quote.timestamp, now));

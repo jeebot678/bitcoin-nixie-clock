@@ -35,8 +35,12 @@ void complete(bool ok=true,int status=200){queued={};queued.request=outstanding;
 namespace ota {Status state;Status status(){return state;}bool due=false,validBoot=true;void begin(){}void healthCheck(uint32_t,bool){}bool bootConfirmed(){return validBoot;}bool checkDue(uint32_t,bool){return due;}void defer(uint32_t){due=false;}bool checkAndInstall(){return true;}}
 namespace telemetry {Snapshot last;std::vector<Command> queued;bool begin(){return true;}void publish(const Snapshot&s){last=s;}bool receive(Command&command){if(queued.empty())return false;command=queued.front();queued.erase(queued.begin());return true;}}
 namespace live {
-Tick pending;bool queued=false,healthy=false,busy=false,usdtAllowed=false;uint8_t connectionCount=2;uint16_t providerMask=3,currentBookMask=0,currentConvertedBookMask=0;
-bool begin(){return true;}bool receive(Tick& tick){if(!queued)return false;tick=pending;queued=false;return true;}
+std::vector<Tick> concurrent;Tick pending;bool queued=false,healthy=false,busy=false,usdtAllowed=false;uint8_t connectionCount=2;uint16_t providerMask=3,currentBookMask=0,currentConvertedBookMask=0;
+bool begin(){return true;}bool receive(Tick& tick){
+  if(!concurrent.empty()){tick=concurrent.front();concurrent.erase(concurrent.begin());return true;}
+  if(!queued)return false;
+  tick=pending;queued=false;return true;
+}
 Status status(){Status s;s.connections=healthy?connectionCount:0;s.providers=healthy?providerMask:0;s.currentBooks=healthy?currentBookMask:0;s.currentConvertedBooks=healthy?currentConvertedBookMask:0;return s;}bool fresh(uint32_t){return healthy;}
 bool pauseAndWait(uint32_t){return true;}void resume(){}void httpBusy(bool value){busy=value;}void allowUsdt(bool value){usdtAllowed=value;}
 }
@@ -93,17 +97,17 @@ void settingsTests(){
     market::complete();processResult(testMillis);unsigned calls=market::calls;testMillis+=std::min<uint32_t>(100,config::kRefreshMs[setting]-1);schedule(testMillis);assert(market::calls==calls);
   }
   refreshDial.stable=4;testMillis+=61000;nextQuoteAt=testMillis+200000;fx.receivedAt=testMillis-61000;
-  schedule(testMillis);assert(market::outstanding.kind==market::Kind::Fx);double oldPrice=guard.price;uint32_t oldReceived=lastQuoteReceived;
-  market::complete();market::queued.quote.price=90000;processResult(testMillis);assert(guard.price==oldPrice&&lastQuoteReceived==oldReceived);
-  display::price(guard.price);packets.clear();lastQuoteReceived=testMillis-btc::staleAfterMs(config::kRefreshMs[4])-1;nextDrawAt=testMillis;draw(testMillis);
+  schedule(testMillis);assert(market::outstanding.kind==market::Kind::Fx);double oldPrice=guard.price;uint32_t oldReceived=latest.receivedAt;
+  market::complete();market::queued.quote.price=90000;processResult(testMillis);assert(guard.price==oldPrice&&latest.receivedAt==oldReceived);
+  display::price(guard.price);packets.clear();latest.receivedAt=testMillis-btc::staleAfterMs(config::kRefreshMs[4])-1;nextDrawAt=testMillis;draw(testMillis);
   for(const auto& packet:packets)assert(packet.bus==HSPI); // Stale chart drawing cannot blank or replace a known price.
   // A large quote waits for another provider rather than lighting an outlier.
   market::outstanding={market::Kind::Quote,3,1,uint32_t(testEpoch)};market::sent=true;inflight=true;market::complete();market::queued.quote.price=150000;processResult(testMillis);assert(guard.price==oldPrice);
 }
 void cacheRuntimeTests(){
-  liveReady=true;live::healthy=true;needDifferentQuote=false;
+  liveReady=true;live::healthy=true;
   testEpoch=1800000000;testMillis+=6000;timelineDial.stable=4;refreshDial.stable=4;fx.usd=1;fx.receivedAt=testMillis;
-  guard.price=83300;guard.acceptedAt=testMillis;lastQuoteReceived=testMillis;lastPriceEpoch=uint32_t(testEpoch);
+  guard.price=83300;guard.acceptedAt=testMillis;latest.receivedAt=testMillis;latest.publishedMs=uint64_t(testEpoch)*1000;
   for(auto& state:rotation.states){state.availableAt=testMillis;state.failures=0;}
   candleSeries[4]={};uint64_t now=chartNowMs();uint32_t current=btc::candleBucket(now,4);
   for(unsigned col=0;col<21;++col)assert(candleSeries[4].add(btc::candleStart(current-20+col,4),83300+col,4,now));
@@ -117,7 +121,7 @@ void cacheRuntimeTests(){
   // A restarted device draws the dated full OHLC snapshot before SNTP.
   btc::CandleSeries restored[5];btc::CandleScale axes[5];CandleStore reboot;assert(reboot.begin(restored,axes));
   assert(!memcmp(&restored[4],&candleSeries[4],sizeof(restored[4])));candleScales[4]=axes[4];
-  testEpoch=0;guard=btc::PriceGuard{};lastPriceEpoch=0;nextDrawAt=testMillis;display::begin();
+  testEpoch=0;guard=btc::PriceGuard{};latest={};nextDrawAt=testMillis;display::begin();
   display::message("SYNC","CLOCK",testMillis);packets.clear();draw(testMillis);
   for(const auto& p:packets)if(p.bus==VSPI)for(int digit=1;digit<16;++digit)assert(p.bytes[digit]==0x80);
   assert(display::startupAnimating());testMillis+=273*config::kStartupCellMs;draw(testMillis);
@@ -125,7 +129,7 @@ void cacheRuntimeTests(){
   auto frame=btc::makeCandles(candleSeries[4],candleScales[4],4,candleStore.savedTimeMs(4));auto chart=frame.plot();
   uint8_t registers[6][8]={};unsigned frames=0;for(const auto& p:packets)if(p.bus==HSPI){++frames;for(unsigned slot=0;slot<6;++slot)registers[config::kMaxShiftOrder[slot]][p.bytes[slot*2]-1]=p.bytes[slot*2+1];}
   assert(frames==8);for(unsigned row=0;row<13;++row)for(unsigned col=0;col<21;++col){auto p=led_matrix::mapPixel(row,col);assert(bool(registers[p.driver][p.digit]&(1U<<p.segmentBit))==btc::plotPixel(chart,row,col));}
-  testEpoch=1800000120;guard=btc::PriceGuard{};guard.accept(83300,0,testMillis);guard.accept(83300,1,testMillis);lastPriceEpoch=uint32_t(testEpoch);
+  testEpoch=1800000120;guard=btc::PriceGuard{};guard.accept(83300,0,testMillis);guard.accept(83300,1,testMillis);latest.publishedMs=uint64_t(testEpoch)*1000;
   // A lost stream requests dated transactions; cached old bars remain visible.
   live::healthy=false;liveReady=false;nextHistoryAt[4]=testMillis;nextQuoteAt=testMillis+100000;for(auto& state:rotation.states)state.availableAt=testMillis;
   schedule(testMillis);assert(market::sent&&market::outstanding.kind==market::Kind::Candles);
@@ -140,12 +144,12 @@ void resetCandleRuntime(){
   refreshDial=btc::Dial(4);timelineDial=btc::Dial(2);refreshDial.initialized=timelineDial.initialized=true;
   adc[35]=config::kRefreshMv[4];adc[34]=config::kTimelineMv[2];
   guard=btc::PriceGuard{};assert(guard.accept(83300,0,testMillis)&&guard.accept(83300,1,testMillis));
-  fx.usd=1;fx.receivedAt=testMillis;quotes.clear();quotes.put(83300,0,testMillis,uint32_t(testEpoch));
-  lastQuoteReceived=testMillis;lastPriceEpoch=uint32_t(testEpoch);lastChartTickAt=testMillis;chartContinuousSince=chartNowMs();
+  fx.usd=1;fx.receivedAt=testMillis;latest={};pricePending=false;
+  latest.receivedAt=testMillis;latest.publishedMs=uint64_t(testEpoch)*1000;lastChartTickAt=testMillis;chartContinuousSince=chartNowMs();
   chartSource=255;chartQuoteReceived=0;shownQuoteKind=lastAcceptedKind=btc::QuoteKind::LastTrade;
-  priceSequence.clear();shownPrice=0;priceReversals=selectionHolds=0;
+  shownPrice=0;priceReversals=selectionHolds=0;
   networkReady=liveReady=streamWarmupStarted=true;live::healthy=true;live::connectionCount=2;live::providerMask=3;live::currentBookMask=live::currentConvertedBookMask=0;live::busy=false;live::queued=false;live::pending={};
-  initialOtaGraceUntil=streamWarmupUntil=testMillis;nextQuoteAt=testMillis+100000;needDifferentQuote=needConfirmation=false;differentQuoteSince=0;
+  initialOtaGraceUntil=streamWarmupUntil=testMillis;nextQuoteAt=testMillis+100000;needConfirmation=false;
   forceOtaPending=ota::due=false;ota::validBoot=true;matrixDiagnostics=false;testEndsAt=tubeTestEndsAt=0;
   market::ready=false;
   for(unsigned w=0;w<5;++w){candleSeries[w]={};candleScales[w]={};candleDirty[w]=candleBackfilled[w]=false;
@@ -222,13 +226,13 @@ void sharedCandleRuntimeTests(){
 }
 void liveFxRuntimeTests(){
   resetCandleRuntime();for(unsigned w=0;w<5;++w)seedRuntimeBars(w);
-  btc::CandleSeries before[5];std::copy(candleSeries,candleSeries+5,before);auto priorBook=quotes;auto priorGuard=guard;
-  uint32_t accepted=acceptedQuotes,received=lastQuoteReceived,chartTick=lastChartTickAt;
+  btc::CandleSeries before[5];std::copy(candleSeries,candleSeries+5,before);auto priorOrder=latest;auto priorGuard=guard;
+  uint32_t accepted=acceptedQuotes,received=latest.receivedAt,chartTick=lastChartTickAt;
   fx.usd=NAN;live::usdtAllowed=false;live::pending={};live::pending.source=1;live::pending.receivedAt=testMillis-40;
   live::pending.quote.timestamp=uint32_t(testEpoch);live::pending.fx=.998;live::queued=true;processLive(testMillis);
   assert(fx.usd==.998&&fx.receivedAt==testMillis-40&&live::usdtAllowed);
-  auto unchanged=[&](){assert(acceptedQuotes==accepted&&lastQuoteReceived==received&&lastChartTickAt==chartTick);
-    assert(!memcmp(&quotes,&priorBook,sizeof(quotes))&&!memcmp(&guard,&priorGuard,sizeof(guard)));
+  auto unchanged=[&](){assert(acceptedQuotes==accepted&&latest.receivedAt==received&&lastChartTickAt==chartTick);
+    assert(latest.publishedMs==priorOrder.publishedMs&&latest.sequence==priorOrder.sequence&&!memcmp(&guard,&priorGuard,sizeof(guard)));
     assert(!memcmp(before,candleSeries,sizeof(before)));};unchanged();
   for(unsigned invalid=0;invalid<7;++invalid){
     fx.usd=NAN;live::usdtAllowed=false;live::pending={};live::pending.source=1;live::pending.receivedAt=testMillis;
@@ -247,7 +251,7 @@ void liveFxRuntimeTests(){
   std::cout<<"PASS: fresh Kraken FX-only ticks update conversion and USDT gating without price/chart mutation; invalid, mixed, stale and expired conversion never enables USDT\n";
 }
 void secondStreamWarmupRuntimeTests(){
-  resetCandleRuntime();live::connectionCount=1;needDifferentQuote=true;differentQuoteSince=testMillis-std::max<uint32_t>(5000,refreshPeriod());
+  resetCandleRuntime();live::connectionCount=1;
   market::outstanding={market::Kind::Quote,0,2,uint32_t(testEpoch)};market::sent=inflight=true;market::complete();processResult(testMillis);
   uint32_t start=testMillis;assert(streamWarmupUntil==start+35000);unsigned calls=market::calls;
   for(unsigned elapsed:{0U,10000U,34999U}){testMillis=start+elapsed;nextQuoteAt=nextHistoryAt[2]=testMillis;schedule(testMillis);assert(market::calls==calls);}
@@ -255,19 +259,19 @@ void secondStreamWarmupRuntimeTests(){
   // ordinary HTTP work until a stale timer expires.
   live::connectionCount=2;nextHistoryAt[2]=testMillis+100000;nextQuoteAt=testMillis;needConfirmation=true;schedule(testMillis);
   assert(market::calls==calls+1&&market::outstanding.kind==market::Kind::Quote);market::complete();processResult(testMillis);
-  live::connectionCount=1;streamWarmupUntil=testMillis+35000;nextQuoteAt=testMillis;needDifferentQuote=true;
+  live::connectionCount=1;streamWarmupUntil=testMillis+35000;nextQuoteAt=testMillis;
   calls=market::calls;schedule(testMillis);assert(market::calls==calls);
   forceOtaPending=true;schedule(testMillis);assert(market::calls==calls+1&&market::outstanding.kind==market::Kind::Ota&&!forceOtaPending);
-  market::complete();processResult(testMillis);live::connectionCount=2;needDifferentQuote=false;fx.receivedAt=testMillis;
+  market::complete();processResult(testMillis);live::connectionCount=2;fx.receivedAt=testMillis;
   std::cout<<"PASS: one fresh stream gets 35 seconds for its second feed; two established feeds bypass that grace; forced signed OTA remains available during reconnect\n";
 }
 
 void soak(){
-  liveReady=false;live::healthy=false;quotes.clear();priceSequence.clear(); // REST-only availability/cooldown soak.
+  liveReady=false;live::healthy=false;latest={};pricePending=false; // REST-only availability/cooldown soak.
   // Two hours across the millis() rollover, including dial changes, transient
   // failures, source rotation, periodic history, FX and unchanged frames.
   uint32_t start=UINT32_MAX-100000;testMillis=start;
-  nextQuoteAt=nextDialsAt=nextDrawAt=start;fx.receivedAt=start;fx.usd=1;guard.acceptedAt=start;lastQuoteReceived=start;
+  nextQuoteAt=nextDialsAt=nextDrawAt=start;fx.receivedAt=start;fx.usd=1;guard.acceptedAt=start;latest.receivedAt=start;
   for(auto&state:rotation.states){state.availableAt=start;state.failures=0;}
   for(auto&deadline:nextHistoryAt)deadline=start;
   std::set<unsigned> sources;unsigned failures=0;
@@ -285,67 +289,50 @@ void assertPriceFrame(double value){
   uint8_t digits[6];assert(btc::priceDigits(value,digits));assert(packets.size()==6);
   for(unsigned module=0;module<6;++module){auto&p=packets[module];assert(p.bus==VSPI&&p.selected==config::kNixieCs[module]&&p.bytes.size()==16&&p.bytes[0]==0xAA);
     for(unsigned digit=1;digit<16;++digit){uint8_t expected=(digit==unsigned(digits[module]?digits[module]:10))?0xC0:0x80;
-      if(p.bytes[digit]!=expected)std::cerr<<"SPI price mismatch: expected="<<value<<" shown="<<shownPrice<<" digits="<<shownDigits<<" at="<<testMillis<<" sequence="<<priceSequence.latest()<<" module="<<module<<" field="<<digit<<"\n";
+      if(p.bytes[digit]!=expected)std::cerr<<"SPI price mismatch: expected="<<value<<" shown="<<shownPrice<<" digits="<<shownDigits<<" at="<<testMillis<<" module="<<module<<" field="<<digit<<"\n";
       assert(p.bytes[digit]==expected);}}
 }
-void assertBoundedPriceFrame(double reference,uint32_t previous,uint32_t prior){
-  const uint32_t center=uint32_t(std::floor(reference+.5));
-  const uint32_t radius=std::max<uint32_t>(2,std::min<uint32_t>(10,uint32_t(std::floor(reference*.0001+.5))));
-  assertPriceFrame(shownDigits);
-  assert(shownDigits>=std::max<uint32_t>(1,center-radius)&&shownDigits<=std::min<uint32_t>(999999,center+radius));
-  assert(std::abs(double(shownDigits)-reference)<=radius);
-  assert(shownDigits!=previous&&(!prior||shownDigits!=prior));
-}
-void boundedDisplayMotionRuntimeTests(){
-  // An unchanged or expired real quote still anchors every selected display
-  // deadline. Rendering must neither walk away from that anchor nor fabricate
-  // accepted market quotes, timestamps, chart observations or cache writes.
+void quietDisplayRuntimeTests(){
+  // Quiet and offline periods never change the displayed value or its age.
   for(unsigned frequency=0;frequency<5;++frequency){
     resetCandleRuntime();refreshDial.stable=frequency;
     for(unsigned w=0;w<5;++w)seedRuntimeBars(w);
     const double reference=83310.4;const uint32_t start=testMillis,period=config::kRefreshMs[frequency];
     guard=btc::PriceGuard{};assert(guard.accept(reference,0,start)&&guard.accept(reference,1,start));
-    quotes.clear();quotes.put(reference,0,start,uint32_t(testEpoch));
-    lastAcceptedSource=0;lastAcceptedKind=btc::QuoteKind::LastTrade;lastQuoteReceived=start;lastPriceEpoch=uint32_t(testEpoch);
-    shownPrice=0;priceSequence.clear();nextNixieAt=start;
-    auto beforeBook=quotes;auto beforeGuard=guard;
+    lastAcceptedSource=0;lastAcceptedKind=btc::QuoteKind::LastTrade;latest.receivedAt=start;latest.publishedMs=uint64_t(testEpoch)*1000;
+    shownPrice=0;nextNixieAt=start;
+    auto beforeGuard=guard;
     btc::CandleSeries bars[5];std::copy(candleSeries,candleSeries+5,bars);
     btc::CandleScale axes[5];std::copy(candleScales,candleScales+5,axes);
     uint32_t accepted=acceptedQuotes,writes=fsMock().writes,frames=nixieFrames,estimated=estimatedFrames;
     packets.clear();refreshNixies(start);assertPriceFrame(83310);assert(!displayEstimated);
-    uint32_t previous=shownDigits,prior=0;
     const unsigned frameCount=frequency==0?400:120;
     for(unsigned frame=1;frame<=frameCount;++frame){
-      if(frame==60){quotes.clear();beforeBook=quotes;} // No retained quote is necessary after a genuine first price.
       if(frame==80){WiFi.connection=0;live::healthy=false;}
       if(frame==100){WiFi.connection=WL_CONNECTED;live::healthy=true;}
       testMillis=start+frame*period-1;packets.clear();refreshNixies(testMillis);assert(packets.empty()&&nixieFrames==frames+frame);
-      ++testMillis;refreshNixies(testMillis);assertBoundedPriceFrame(reference,previous,prior);
-      prior=previous;previous=shownDigits;
+      ++testMillis;refreshNixies(testMillis);assertPriceFrame(reference);assert(!displayEstimated);
       assert(nixieFrames==frames+frame+1&&nextNixieAt==testMillis+period);
-      assert(shownPrice==reference&&shownQuoteReceived==start&&shownQuoteTimestamp==lastPriceEpoch);
-      if(uint32_t(testMillis-start)>btc::staleAfterMs(period)||!wifi.online())assert(displayEstimated);
-      if(displayEstimated)++estimated;
+      assert(shownPrice==reference&&shownQuoteReceived==start&&shownQuoteTimestamp==latest.publishedMs/1000);
       assert(estimatedFrames==estimated);
-      assert(lastQuoteReceived==start&&guard.price==reference&&acceptedQuotes==accepted&&fsMock().writes==writes);
-      assert(!memcmp(&beforeBook,&quotes,sizeof(quotes))&&!memcmp(&beforeGuard,&guard,sizeof(guard)));
+      assert(latest.receivedAt==start&&guard.price==reference&&acceptedQuotes==accepted&&fsMock().writes==writes);
+      assert(!memcmp(&beforeGuard,&guard,sizeof(guard)));
       assert(!memcmp(bars,candleSeries,sizeof(bars)));assertSameScales(axes,candleScales);
       if((frame>=80&&frame<100)||(uint32_t(testMillis-start)>btc::staleAfterMs(period)&&frame%20==0)){
         packets.clear();nextDrawAt=testMillis;draw(testMillis);
         for(const auto& packet:packets)assert(packet.bus==HSPI); // Offline/stale drawing cannot overwrite the known-price frame.
       }
     }
-    assert(priceTransitions==frameCount&&priceChanges==frameCount&&!priceReversals&&!selectionHolds);
+    assert(priceTransitions==frameCount&&!priceChanges&&!priceReversals&&selectionHolds==frameCount);
     assert(minimumFrameGap==period&&maximumFrameGap==period);
-    // A new genuine price wins on the next deadline and becomes the new fixed
-    // center; cosmetic rendering from the old reference never enters OHLC.
-    testMillis+=period;btc::Quote fresh;fresh.price=83342.25;fresh.timestamp=uint32_t(testEpoch);
+    // A new price takes effect before the next timer deadline.
+    ++testMillis;btc::Quote fresh;fresh.price=83342.25;fresh.timestamp=uint32_t(++testEpoch);
     acceptQuote(fresh,0,testMillis,uint32_t(testEpoch),testMillis);
     if(guard.price!=fresh.price)acceptQuote(fresh,1,testMillis,uint32_t(testEpoch),testMillis); // A >10-minute outage needs independent guard confirmation.
     packets.clear();refreshNixies(testMillis);assertPriceFrame(83342);assert(!displayEstimated);
     assert(shownPrice==fresh.price&&shownQuoteReceived==testMillis&&shownQuoteTimestamp==fresh.timestamp&&acceptedQuotes==accepted+1);
   }
-  std::cout<<"PASS: bounded display-only motion at all five cadences with unchanged, expired, absent and offline quotes, no random walk/reversals or fake market/cache updates, and exact genuine-price recovery\n";
+  std::cout<<"PASS: actual last price held across silent and offline intervals at every dial setting, no fake quotes, chart writes or estimates, and immediate recovery\n";
 }
 void nixieCadenceTests(){
   assert(wifi.online()&&!wifi.portalActive());
@@ -353,94 +340,131 @@ void nixieCadenceTests(){
   for(unsigned setting=0;setting<5;++setting){
     uint32_t period=config::kRefreshMs[setting],start=initial+setting*10000000;
     testMillis=start;refreshDial.stable=setting;guard=btc::PriceGuard{};guard.accept(83300,0,start);assert(guard.accept(83300,1,start));
-    quotes.clear();priceSequence.clear();shownPrice=0;lastQuoteReceived=start;nextNixieAt=start;needConfirmation=false;
+    latest={};pricePending=false;shownPrice=0;latest.receivedAt=start;nextNixieAt=start;needConfirmation=false;
     packets.clear();refreshNixies(start);assertPriceFrame(83300);uint32_t frames=nixieFrames;
     // A history/TLS request can remain blocked while the independent stream
-    // updates the latest value. It cannot block or accelerate tube frames.
+    // updates the latest value. Neither the dial nor HTTP can delay it.
     inflight=true;market::sent=true;
     testMillis=start+period/2;
     for(uint8_t source:{uint8_t(1),uint8_t(0)}){live::pending.quote.price=83342;live::pending.quote.timestamp=uint32_t(testEpoch);live::pending.receivedAt=testMillis;live::pending.source=source;live::queued=true;processLive(testMillis);}
     assert(guard.price==83342&&shownPrice==83300);
-    packets.clear();refreshNixies(testMillis);assert(packets.empty()&&nixieFrames==frames);
-    testMillis=start+period-1;refreshNixies(testMillis);assert(packets.empty());
-    testMillis=start+period;refreshNixies(testMillis);assertPriceFrame(83342);assert(nixieFrames==frames+1);
-    packets.clear();testMillis=start+2*period;refreshNixies(testMillis);assertBoundedPriceFrame(83342,83342,83300);assert(nixieFrames==frames+2); // Repeated real quotes receive bounded display-only motion at this deadline.
-    inflight=false;market::sent=false;needDifferentQuote=false;
+    packets.clear();refreshNixies(testMillis);assertPriceFrame(83342);
+    assert(nixieFrames==frames+1&&nextNixieAt==start+period);
+    packets.clear();testMillis=start+period-1;refreshNixies(testMillis);assert(packets.empty());
+    testMillis=start+period;refreshNixies(testMillis);assertPriceFrame(83342);assert(nixieFrames==frames+2);
+    packets.clear();testMillis=start+2*period;refreshNixies(testMillis);assertPriceFrame(83342);assert(nixieFrames==frames+3);
+    inflight=false;market::sent=false;
   }
   // A dial change takes effect immediately even with a network request active.
   testMillis+=100;refreshDial.stable=4;refreshDial.candidate=-1;nextDialsAt=testMillis;
   inflight=true;adc[35]=1774;readDials(testMillis);testMillis+=151;readDials(testMillis);assert(refreshDial.stable==0&&nextNixieAt==testMillis);
-  lastQuoteReceived=testMillis;packets.clear();refreshNixies(testMillis);assertPriceFrame(shownDigits);assert(nextNixieAt==testMillis+100);inflight=false;refreshDial.stable=1;
+  latest.receivedAt=testMillis;packets.clear();refreshNixies(testMillis);assertPriceFrame(shownDigits);assert(nextNixieAt==testMillis+100);inflight=false;refreshDial.stable=1;
   // Once a stream is fresh, REST traffic is only needed for confirmation or fallback.
-  needConfirmation=false;needDifferentQuote=false;live::healthy=true;fx.usd=1;fx.receivedAt=testMillis;nextQuoteAt=testMillis;for(auto&deadline:nextHistoryAt)deadline=testMillis+100000;
+  needConfirmation=false;live::healthy=true;fx.usd=1;fx.receivedAt=testMillis;nextQuoteAt=testMillis;for(auto&deadline:nextHistoryAt)deadline=testMillis+100000;
   unsigned calls=market::calls;schedule(testMillis);assert(market::calls==calls);
   live::healthy=false;for(auto&state:rotation.states)state.availableAt=testMillis;schedule(testMillis);assert(market::calls==calls+1&&live::busy);
   market::complete();processResult(testMillis);assert(!live::busy);
-  // Cadence and bounded motion from a stale actual reference survive rollover.
-  testMillis=UINT32_MAX-249;lastQuoteReceived=fx.receivedAt=testMillis;shownPrice=0;priceSequence.clear();packets.clear();refreshNixies(testMillis);assertPriceFrame(guard.price);
+  // Timer refreshes of the same real price survive rollover.
+  testMillis=UINT32_MAX-249;latest.receivedAt=fx.receivedAt=testMillis;shownPrice=0;packets.clear();refreshNixies(testMillis);assertPriceFrame(guard.price);
   packets.clear();testMillis=249;refreshNixies(testMillis);assert(packets.empty());
-  testMillis=250;refreshNixies(testMillis);assertBoundedPriceFrame(guard.price,uint32_t(std::floor(guard.price+.5)),0);
-  uint32_t previous=shownDigits;packets.clear();testMillis+=btc::staleAfterMs(500)+1;refreshNixies(testMillis);assertBoundedPriceFrame(guard.price,previous,0);assert(displayEstimated&&shownPrice==guard.price);
-  lastQuoteReceived=testMillis;packets.clear();refreshNixies(testMillis);assert(packets.empty()); // Same deadline cannot produce a second frame.
+  testMillis=250;refreshNixies(testMillis);assertPriceFrame(guard.price);
+  packets.clear();testMillis+=btc::staleAfterMs(500)+1;refreshNixies(testMillis);assertPriceFrame(guard.price);assert(!displayEstimated&&shownPrice==guard.price);
+  latest.receivedAt=testMillis;packets.clear();refreshNixies(testMillis);assert(packets.empty()); // Same deadline cannot produce a second frame.
   // A late loop emits one current frame, without fake catch-up frames or timer drift.
-  uint32_t deadline=nextNixieAt;testMillis=deadline+1005;lastQuoteReceived=testMillis;packets.clear();refreshNixies(testMillis);assertPriceFrame(shownDigits);assert(nextNixieAt==deadline+1500);
+  uint32_t deadline=nextNixieAt;testMillis=deadline+1005;latest.receivedAt=testMillis;packets.clear();refreshNixies(testMillis);assertPriceFrame(shownDigits);assert(nextNixieAt==deadline+1500);
   // Confirming the default detent must not emit an early same-frequency frame.
   deadline=nextNixieAt;refreshDial.initialized=false;refreshDial.candidate=-1;
   nextDialsAt=testMillis;adc[35]=1328;readDials(testMillis);testMillis+=151;readDials(testMillis);
   assert(refreshDial.initialized&&refreshDial.stable==1&&nextNixieAt==deadline);
-  std::cout<<"PASS: actual Nixie SPI frames at all five selected intervals, bounded repeated/stale rendering, newest stream values, blocked history/TLS, immediate dial changes, REST fallback and millis rollover\n";
+  std::cout<<"PASS: actual Nixie SPI frames at all five selected intervals, exact repeated/stale rendering, newest stream values, blocked history/TLS, immediate dial changes, REST fallback and millis rollover\n";
 }
-void quoteSelectionRuntimeTests(){
-  testMillis+=6000;refreshDial.stable=1;guard=btc::PriceGuard{};quotes.clear();priceSequence.clear();shownPrice=0;
-  auto tick=[&](uint8_t provider,double value){live::pending.quote.price=value;live::pending.quote.timestamp=uint32_t(testEpoch);live::pending.receivedAt=testMillis;live::pending.source=provider;live::queued=true;processLive(testMillis);};
-  tick(0,80010.25);tick(1,80017.6);tick(0,80010.25);
-  for(unsigned i=0;i<100;++i)tick(1,80017.6);
-  packets.clear();refreshNixies(testMillis);assertPriceFrame(80018);
-  testMillis+=500;tick(1,80017.6);packets.clear();refreshNixies(testMillis);assertPriceFrame(80010);
-  assert(shownSource==0&&shownPrice==80010.25&&guard.price==80017.6&&lastPriceEpoch==uint32_t(testEpoch));
-  testMillis+=500;tick(1,80017.6);packets.clear();refreshNixies(testMillis);assertBoundedPriceFrame(shownPrice,80010,80018);
-  assert(priceReversals==0&&selectionHolds==0&&displayEstimated);
-  testMillis+=500;tick(2,80024.2);packets.clear();refreshNixies(testMillis);assertPriceFrame(80024); // A new genuine number replaces the estimate.
-  // Expired alternative quotes cannot be used to create apparent movement.
-  testMillis+=5000;tick(1,80017.6);packets.clear();refreshNixies(testMillis);assertPriceFrame(80018);
-  assert(guard.price==80017.6&&shownPrice==80017.6&&lastPriceEpoch==uint32_t(testEpoch));
-  quotes.clear();
-  std::cout<<"PASS: actual runtime/SPI source rotation survives burst overwrite, estimates through two-number scarcity without reversing, resumes exact genuine prices, and preserves market prices/publication timestamps\n";
+live::Tick marketTick(uint8_t source,double price,uint64_t stamp,uint32_t received,uint32_t sequence){
+  live::Tick t;t.source=source;t.receivedAt=received;t.sequence=sequence;
+  t.quote.price=price;t.quote.timestamp=uint32_t(stamp/1000);t.quote.timestampMs=stamp;
+  return t;
 }
-void sequencedPriceRuntimeTests(){
-  const double realQuotes[4]={83111.25,83222.25,83333.25,83444.25};
-  for(unsigned frequency=0;frequency<5;++frequency){
-    resetCandleRuntime();refreshDial.stable=frequency;quotes.clear();shownPrice=0;nextNixieAt=testMillis;
-    for(unsigned w=0;w<5;++w)seedRuntimeBars(w);
-    uint32_t start=testMillis,period=config::kRefreshMs[frequency],frames=nixieFrames;
-    time_t initialEpoch=testEpoch;uint32_t last=0,previousDistinct=0;std::set<unsigned> sources;
-    for(unsigned frame=0;frame<9;++frame){
-      if(frame){testMillis=start+frame*period-1;packets.clear();refreshNixies(testMillis);assert(packets.empty()&&nixieFrames==frames+frame);}
-      testMillis=start+frame*period;testEpoch=initialEpoch+frame*period/1000;uint32_t accepted=acceptedQuotes;
-      for(unsigned source=0;source<4;++source){
-        live::pending={};live::pending.source=source;live::pending.receivedAt=testMillis;
-        live::pending.quote.price=realQuotes[source];live::pending.quote.timestamp=uint32_t(testEpoch);
-        live::queued=true;processLive(testMillis);
-      }
-      assert(acceptedQuotes==accepted+4);btc::CandleSeries before[5];btc::CandleScale axes[5];
-      std::copy(candleSeries,candleSeries+5,before);std::copy(candleScales,candleScales+5,axes);
-      packets.clear();refreshNixies(testMillis);assertPriceFrame(shownDigits);
-      assert(shownSource<4&&shownPrice==realQuotes[shownSource]&&shownDigits==uint32_t(std::floor(realQuotes[shownSource]+.5)));
-      assert(shownQuoteReceived==testMillis&&shownQuoteTimestamp==uint32_t(testEpoch)&&shownQuoteKind==btc::QuoteKind::LastTrade);
-      assert(nixieFrames==frames+frame+1&&nextNixieAt==testMillis+period&&acceptedQuotes==accepted+4);
-      assert(!memcmp(before,candleSeries,sizeof(before)));assertSameScales(axes,candleScales);
-      if(last){assert(shownDigits!=last&&shownDigits!=previousDistinct);previousDistinct=last;}
-      last=shownDigits;sources.insert(shownSource);if(frame==3)assert(sources.size()==4); // Exhaust unused genuine choices before recycling.
+void latestPriceRuntimeTests(){
+  for(int setting=0;setting<5;++setting){
+    resetCandleRuntime();refreshDial.stable=setting;
+    const uint32_t start=testMillis,period=refreshPeriod();
+    const uint64_t stamp=uint64_t(testEpoch)*1000;
+    packets.clear();refreshNixies(start);assertPriceFrame(83300);
+    const uint32_t frames=nixieFrames;
+    // A late second feed is drained last. Only the newest market observation
+    // gets one set of SPI commands, even before the 60-second deadline.
+    testMillis=start+2;
+    live::concurrent={marketTick(1,83312.50,stamp+700,start+1,1),marketTick(0,83123,stamp+699,start+2,2)};
+    processLive(testMillis);packets.clear();refreshNixies(testMillis);assertPriceFrame(83313);
+    assert(shownPrice==83312.50&&shownSource==1&&shownQuoteReceived==start+1&&latest.publishedMs==stamp+700);
+    assert(nextNixieAt==start+period&&nixieFrames==frames+1&&!pricePending);
+    // A second update in the very same millisecond and a genuine A-B-A
+    // are both allowed. Decimal-only updates advance the quote metadata.
+    for(auto price:{83300.0,83312.50,83312.51}){
+      live::concurrent={marketTick(1,price,stamp+700,testMillis,latest.sequence+1)};
+      processLive(testMillis);packets.clear();refreshNixies(testMillis);assertPriceFrame(price);
+      assert(shownPrice==price&&guard.price==price&&!displayEstimated&&shownQuoteReceived==testMillis);
     }
-    assert(priceTransitions==8&&priceChanges==8&&multiDigitChanges==8&&priceReversals==0&&selectionHolds==0);
-    assert(minimumFrameGap==period&&maximumFrameGap==period&&sources.size()==4);
+    assert(priceReversals==2&&selectionHolds==1);
+    // Same publication and receipt millisecond across workers: actual
+    // producer order beats round-robin read order, including counter wrap.
+    ++testMillis;
+    live::concurrent={marketTick(0,83401.49,stamp+701,testMillis,0),marketTick(1,83311,stamp+701,testMillis,UINT32_MAX)};
+    processLive(testMillis);packets.clear();refreshNixies(testMillis);assertPriceFrame(83401);
+    assert(shownSource==0&&guard.price==83401.49);
+    uint32_t accepted=acceptedQuotes;
+    ++testMillis;
+    live::concurrent={marketTick(0,83201,stamp+699,testMillis,3),marketTick(1,83202,stamp+701,start+1,4)};
+    processLive(testMillis);packets.clear();refreshNixies(testMillis);
+    assert(packets.empty()&&acceptedQuotes==accepted&&shownPrice==83401.49);
+    nextTelemetryAt=testMillis;publishTelemetry(testMillis);
+    assert(telemetry::last.marketPrice==telemetry::last.displayPrice&&telemetry::last.digits==83401);
+    assert(telemetry::last.quoteAge==telemetry::last.displayQuoteAge&&!telemetry::last.displayEstimated);
+    // No backlog remains to replay on this or a missed timer deadline.
+    testMillis=start+3*period;packets.clear();refreshNixies(testMillis);assertPriceFrame(83401);
+    assert(nextNixieAt==start+4*period&&nixieFrames==frames+6);
+    packets.clear();refreshNixies(testMillis);assert(packets.empty());
   }
-  std::cout<<"PASS: all five dial cadences render only four validated real quotes, visit unused choices, forbid immediate reversals, preserve exact publication times and leave quote counters/candles/scales untouched by selection\n";
+  resetCandleRuntime();testMillis=UINT32_MAX-2;
+  guard=btc::PriceGuard{};const uint64_t stamp=uint64_t(testEpoch)*1000;
+  live::concurrent={marketTick(0,83312,stamp,testMillis,10)};
+  processLive(testMillis);packets.clear();refreshNixies(testMillis);assertPriceFrame(83312);
+  testMillis=1;
+  live::concurrent={marketTick(0,83320,stamp,1,11),marketTick(1,83310,stamp-1,1,12)};
+  processLive(testMillis);packets.clear();refreshNixies(testMillis);assertPriceFrame(83320);
+  assert(guard.confirmed()&&!needConfirmation&&shownQuoteReceived==1&&shownSource==0);
+  std::cout<<"PASS: all five dials bypassed on arrival, exact SPI rounding, repeats, reversals, out-of-order feeds, equal timestamps, confirmation, deadline skipping and wrap\n";
+}
+void delayedHttpRuntimeTests(){
+  resetCandleRuntime();
+  const uint64_t stamp=uint64_t(testEpoch)*1000;
+  for(bool dated:{false,true}){
+    assert(dispatch(market::Kind::Quote,dated?0:3,2,testMillis,uint32_t(testEpoch)));
+    ++testMillis;
+    live::concurrent={marketTick(1,83320.75,stamp+900,testMillis,33)};
+    processLive(testMillis);packets.clear();refreshNixies(testMillis);assertPriceFrame(83321);
+    uint32_t accepted=acceptedQuotes,receipt=shownQuoteReceived;
+    testMillis+=10;live::healthy=false;market::complete();
+    market::queued.quote.price=83301;market::queued.epoch=uint32_t(testEpoch)+1;
+    market::queued.quote.timestamp=dated?uint32_t(testEpoch):0;
+    market::queued.quote.timestampMs=dated?stamp+899:0;
+    processResult(testMillis);packets.clear();refreshNixies(testMillis);
+    assert(packets.empty()&&guard.price==83320.75&&shownQuoteReceived==receipt&&acceptedQuotes==accepted);
+  }
+  // A genuinely new REST fallback also bypasses the 60-second dial.
+  ++testEpoch;++testMillis;assert(dispatch(market::Kind::Quote,3,2,testMillis,uint32_t(testEpoch)));
+  market::complete();market::queued.quote.timestamp=0;market::queued.quote.price=83311.49;
+  processResult(testMillis);packets.clear();refreshNixies(testMillis);assertPriceFrame(83311);
+  assert(shownSource==3&&shownPrice==83311.49&&shownQuoteReceived==testMillis);
+  ++testEpoch;++testMillis;assert(dispatch(market::Kind::Fx,1,2,testMillis,uint32_t(testEpoch)));
+  market::complete();market::queued.quote.timestamp=0;market::queued.quote.price=83344.51;
+  processResult(testMillis);packets.clear();refreshNixies(testMillis);assertPriceFrame(83345);
+  assert(shownSource==1&&shownPrice==83344.51&&fx.usd==1&&fx.receivedAt==testMillis);
+  std::cout<<"PASS: delayed dated and undated REST replies cannot rewind a live quote, genuine REST fallback updates immediately\n";
 }
 void convertedBookRuntimeTests(){
   resetCandleRuntime();refreshDial.stable=0;live::providerMask=(1U<<0)|(1U<<4);live::currentBookMask=live::currentConvertedBookMask=1U<<4;
   for(unsigned w=0;w<5;++w){seedRuntimeBars(w);nextHistoryAt[w]=testMillis+120000;}
-  quotes.clear();shownPrice=0;nextNixieAt=nextQuoteAt=testMillis;
+  latest={};pricePending=false;shownPrice=0;nextNixieAt=nextQuoteAt=testMillis;
   uint32_t start=testMillis,originalEpoch=uint32_t(testEpoch),calls=market::calls;const double converted=85500.0*.999;
   fx.usd=1.2; // A source-4 converted quote is already USD; unrelated global FX must not multiply it again.
   auto incoming=[&](uint8_t source,double price,btc::QuoteKind kind){
@@ -456,36 +480,33 @@ void convertedBookRuntimeTests(){
   assert(guard.price==converted&&lastAcceptedKind==btc::QuoteKind::ConvertedBboMidpoint);
   assert(chartReceipt==chartQuoteReceived&&chartTick==lastChartTickAt&&continuous==chartContinuousSince&&!memcmp(beforeConversion,candleSeries,sizeof(beforeConversion)));
   assertSameScales(axes,candleScales);packets.clear();refreshNixies(testMillis);assertPriceFrame(85415);assert(shownQuoteKind==btc::QuoteKind::ConvertedBboMidpoint);
-  uint32_t accepted=acceptedQuotes,last=shownDigits,prior=84567;std::set<unsigned> kinds;
+  uint32_t accepted=acceptedQuotes;
   for(unsigned frame=3;frame<=302;++frame){
     testMillis=start+frame*100;testEpoch=originalEpoch+frame/10;incoming(0,83310.4,btc::QuoteKind::LastTrade);
     btc::CandleSeries before[5];std::copy(candleSeries,candleSeries+5,before);uint32_t realAccepted=acceptedQuotes;
     packets.clear();refreshNixies(testMillis);assertPriceFrame(shownDigits);
-    assert(shownDigits!=last&&shownDigits!=prior&&!needDifferentQuote);prior=last;last=shownDigits;
+    assert(shownDigits==83310&&!displayEstimated);
     assert(realAccepted==accepted+frame-2&&acceptedQuotes==realAccepted&&!memcmp(before,candleSeries,sizeof(before))&&chartSource==0);
-    kinds.insert(unsigned(shownQuoteKind));
-    if(shownQuoteKind==btc::QuoteKind::LastTrade)assert(shownSource==0&&shownPrice==83310.4&&shownQuoteReceived==testMillis&&shownQuoteTimestamp==uint32_t(testEpoch));
-    else if(shownQuoteKind==btc::QuoteKind::BboMidpoint)assert(shownSource==4&&shownPrice==84567.25&&shownQuoteReceived==start+100&&shownQuoteTimestamp==originalEpoch);
-    else assert(shownQuoteKind==btc::QuoteKind::ConvertedBboMidpoint&&shownSource==4&&shownPrice==converted&&shownQuoteReceived==start+200&&shownQuoteTimestamp==originalEpoch);
+    assert(shownQuoteKind==btc::QuoteKind::LastTrade&&shownSource==0&&shownPrice==83310.4&&shownQuoteReceived==testMillis&&shownQuoteTimestamp==uint32_t(testEpoch));
     for(unsigned w=0;w<5;++w)for(const auto& bar:candleSeries[w].bars)if(bar.bucket)assert(bar.high<=8331100);
     schedule(testMillis);assert(market::calls==calls&&!inflight&&!live::busy);
   }
-  assert(kinds.size()==3&&priceTransitions==302&&priceChanges==302&&multiDigitChanges==302&&priceReversals==0&&selectionHolds==0&&minimumFrameGap==100&&maximumFrameGap==100);
+  assert(priceTransitions==302&&priceChanges==3&&multiDigitChanges==3&&priceReversals==0&&selectionHolds==299&&minimumFrameGap==100&&maximumFrameGap==100);
   nextTelemetryAt=testMillis;publishTelemetry(testMillis);assert(telemetry::last.currentBooks==16&&telemetry::last.currentConvertedBooks==16&&telemetry::last.chartSource==0);
   // Even without a canonical venue, an accepted conversion is display-only.
-  // Rejecting that conversion must not revoke the independent native USD book.
+  // Rejecting an outlier must preserve the latest valid converted price.
   live::providerMask=1U<<4;live::connectionCount=1;testMillis=start+61000;testEpoch=originalEpoch+61;
   std::copy(candleSeries,candleSeries+5,beforeConversion);chartReceipt=chartQuoteReceived;chartTick=lastChartTickAt;continuous=chartContinuousSince;
   incoming(4,converted+.25,btc::QuoteKind::ConvertedBboMidpoint);
   assert(chartReceipt==chartQuoteReceived&&chartTick==lastChartTickAt&&continuous==chartContinuousSince&&!memcmp(beforeConversion,candleSeries,sizeof(beforeConversion)));
   uint32_t acceptedBeforeReject=acceptedQuotes;incoming(4,150000,btc::QuoteKind::ConvertedBboMidpoint);assert(acceptedQuotes==acceptedBeforeReject&&needConfirmation);
-  btc::DisplayQuote current;assert(quotes.choose(testMillis,83310,0,guard.price,true,current,16,nullptr,0,16)&&current.kind==btc::QuoteKind::BboMidpoint&&current.receivedAt==start+100);
+  packets.clear();refreshNixies(testMillis);assertPriceFrame(converted+.25);assert(shownPrice==converted+.25);
   live::currentConvertedBookMask=live::currentBookMask=0;live::providerMask=3;live::connectionCount=2;live::pending={};
-  std::cout<<"PASS: three genuine Coinbase/native-Bitfinex/converted-Bitfinex values change at all 302 actual 100 ms deadlines with zero immediate reversals or HTTP, distinct original publication fields, no double FX/counter inflation, and no converted OHLC observations even during a canonical outage\n";
+  std::cout<<"PASS: newer Coinbase prices replace native and converted Bitfinex midpoints without replay or HTTP, distinct original publication fields, no double FX/counter inflation, and no converted OHLC observations even during a canonical outage\n";
 }
 void canonicalChartRuntimeTests(){
   resetCandleRuntime();refreshDial.stable=0;for(unsigned w=0;w<5;++w)seedRuntimeBars(w);
-  live::providerMask=(1U<<0)|(1U<<4);quotes.clear();shownPrice=0;nextNixieAt=testMillis;
+  live::providerMask=(1U<<0)|(1U<<4);latest={};pricePending=false;shownPrice=0;nextNixieAt=testMillis;
   auto tick=[&](uint8_t source,double price,btc::QuoteKind kind){
     live::pending={};live::pending.source=source;live::pending.receivedAt=testMillis;
     live::pending.quote.price=price;live::pending.quote.timestamp=uint32_t(testEpoch);live::pending.quote.kind=kind;
@@ -542,7 +563,7 @@ void canonicalChartRuntimeTests(){
 void quietCurrentBookRuntimeTests(){
   resetCandleRuntime();refreshDial.stable=0;live::providerMask=(1U<<0)|(1U<<4);live::currentBookMask=1U<<4;
   for(unsigned w=0;w<5;++w){seedRuntimeBars(w);nextHistoryAt[w]=testMillis+120000;}
-  quotes.clear();shownPrice=0;nextNixieAt=nextQuoteAt=testMillis;
+  latest={};pricePending=false;shownPrice=0;nextNixieAt=nextQuoteAt=testMillis;
   uint32_t start=testMillis;time_t startEpoch=testEpoch;
   auto incoming=[&](uint8_t source,double price,btc::QuoteKind kind){
     live::pending={};live::pending.source=source;live::pending.receivedAt=testMillis;
@@ -551,54 +572,40 @@ void quietCurrentBookRuntimeTests(){
   };
   incoming(0,83310.4,btc::QuoteKind::LastTrade);packets.clear();refreshNixies(testMillis);assertPriceFrame(83310);
   testMillis=start+100;incoming(4,84567,btc::QuoteKind::BboMidpoint);
-  uint32_t publishedAt=testMillis,publishedEpoch=uint32_t(testEpoch),acceptedAtPublication=acceptedQuotes,calls=market::calls;
+  uint32_t acceptedAtPublication=acceptedQuotes,calls=market::calls;
   packets.clear();refreshNixies(testMillis);assertPriceFrame(84567);
-  uint32_t previous=84567,prior=83310;
   for(unsigned frame=2;frame<=300;++frame){
     testMillis=start+frame*100;testEpoch=startEpoch+frame/10;incoming(0,83310.4,btc::QuoteKind::LastTrade);
     uint32_t actualAccepted=acceptedQuotes;btc::CandleSeries beforeRender[5];std::copy(candleSeries,candleSeries+5,beforeRender);
-    packets.clear();refreshNixies(testMillis);assertBoundedPriceFrame(shownPrice,previous,prior);
-    prior=previous;previous=shownDigits;
+    packets.clear();refreshNixies(testMillis);assertPriceFrame(83310.4);
     assert(acceptedQuotes==actualAccepted&&!memcmp(beforeRender,candleSeries,sizeof(beforeRender)));
     assert(chartSource==0&&chartQuoteReceived==testMillis&&acceptedQuotes==acceptedAtPublication+frame-1);
-    if(shownSource==4){assert(shownQuoteKind==btc::QuoteKind::BboMidpoint&&shownQuoteReceived==publishedAt);
-      btc::DisplayQuote current;assert(quotes.choose(testMillis,83310,0,guard.price,true,current,live::currentBookMask));
-      assert(current.source==4&&current.receivedAt==publishedAt&&current.timestamp==publishedEpoch&&current.price==84567);}
+    assert(shownSource==0&&shownQuoteReceived==testMillis&&shownPrice==83310.4);
     for(unsigned w=0;w<5;++w)for(const auto& bar:candleSeries[w].bars)if(bar.bucket)assert(bar.high<=8331100);
-    schedule(testMillis);assert(market::calls<=calls+1&&priceReversals==0);
+    schedule(testMillis);assert(market::calls<=calls+1&&priceReversals==1);
   }
-  assert(priceTransitions==300&&priceChanges==300&&multiDigitChanges>1&&!selectionHolds&&minimumFrameGap==100&&maximumFrameGap==100);
+  assert(priceTransitions==300&&priceChanges==2&&multiDigitChanges==2&&selectionHolds==298&&minimumFrameGap==100&&maximumFrameGap==100);
   if(inflight){market::complete(false);market::queued.deferred=true;processResult(testMillis);}calls=market::calls;
-  // Invalidating the producer's book state immediately removes its expired
-  // publication from selection; neither reconnection nor fake receipt refresh
-  // can resurrect it. Display-only estimates can continue from the actual
-  // remaining reference without putting expired publications back in the book.
+  // Invalidating a book cannot resurrect an older entry or renew receipt age.
   live::currentBookMask=0;testMillis+=100;incoming(0,83310.4,btc::QuoteKind::LastTrade);
-  uint32_t lastAccepted=acceptedQuotes,realReceipt=lastQuoteReceived;
-  packets.clear();refreshNixies(testMillis);assertBoundedPriceFrame(shownPrice,previous,prior);
-  prior=previous;previous=shownDigits;
+  uint32_t lastAccepted=acceptedQuotes,realReceipt=latest.receivedAt;
+  packets.clear();refreshNixies(testMillis);assertPriceFrame(83310.4);
   assert(shownSource==0&&shownQuoteReceived==realReceipt&&shownQuoteTimestamp==uint32_t(testEpoch));
-  btc::DisplayQuote selected;assert(quotes.choose(testMillis,83310,0,guard.price,true,selected,0)&&selected.source==0);
-  testMillis+=100;packets.clear();refreshNixies(testMillis);assertBoundedPriceFrame(shownPrice,previous,prior);
-  prior=previous;previous=shownDigits;
-  // A stale reference still drives rendering, while provider cooldowns and
-  // publication age retain their original meaning for network recovery.
   live::healthy=false;testMillis=realReceipt+btc::staleAfterMs(100)+1;packets.clear();refreshNixies(testMillis);
-  assertBoundedPriceFrame(guard.price,previous,prior);
-  assert(displayEstimated&&shownQuoteReceived==realReceipt&&acceptedQuotes==lastAccepted);
+  assertPriceFrame(guard.price);assert(!displayEstimated&&shownQuoteReceived==realReceipt&&acceptedQuotes==lastAccepted);
   fx.receivedAt=testMillis;streamWarmupUntil=testMillis;nextQuoteAt=testMillis;
   for(auto& deadline:nextHistoryAt)deadline=testMillis+100000;
   for(auto& state:rotation.states)state.availableAt=testMillis+10000;
   schedule(testMillis);assert(market::calls==calls&&!inflight);
   testMillis+=500;rotation.states[0].availableAt=testMillis;schedule(testMillis);
   assert(market::calls==calls+1&&market::outstanding.kind==market::Kind::Quote&&market::outstanding.source==0);
-  market::complete();processResult(testMillis);assert(acceptedQuotes==lastAccepted+1&&!live::busy);
+  ++testEpoch;market::complete();processResult(testMillis);assert(acceptedQuotes==lastAccepted+1&&!live::busy);
   live::healthy=true;live::currentBookMask=0;live::providerMask=3;live::pending={};
-  std::cout<<"PASS: two real values plus bounded display estimates change every 100 ms without A-B-A reversal, timestamp renewal, fake counters or chart observations; current-book invalidation, stale provenance and provider backoff remain enforced\n";
+  std::cout<<"PASS: a quiet valid book never displaces new trades or renews its timestamp; current-book invalidation, stale provenance and provider backoff remain enforced\n";
 }
 void rejectedBookRuntimeTests(){
   resetCandleRuntime();refreshDial.stable=0;live::providerMask=(1U<<0)|(1U<<4);live::currentBookMask=1U<<4;
-  quotes.clear();shownPrice=0;nextNixieAt=testMillis;uint32_t start=testMillis;time_t initialEpoch=testEpoch;
+  latest={};pricePending=false;shownPrice=0;nextNixieAt=testMillis;uint32_t start=testMillis;time_t initialEpoch=testEpoch;
   auto incoming=[&](uint8_t source,double price,btc::QuoteKind kind){
     live::pending={};live::pending.source=source;live::pending.receivedAt=testMillis;
     live::pending.quote.price=price;live::pending.quote.timestamp=uint32_t(testEpoch);live::pending.quote.kind=kind;
@@ -608,87 +615,83 @@ void rejectedBookRuntimeTests(){
   testMillis=start+100;incoming(4,84567,btc::QuoteKind::BboMidpoint);packets.clear();refreshNixies(testMillis);assertPriceFrame(84567);
   testMillis=start+6100;testEpoch=initialEpoch+6;incoming(0,83310.4,btc::QuoteKind::LastTrade);
   btc::CandleSeries canonical[5];std::copy(candleSeries,candleSeries+5,canonical);uint32_t accepted=acceptedQuotes;
-  btc::DisplayQuote selected;assert(quotes.choose(testMillis,83310,0,guard.price,true,selected,live::currentBookMask)&&selected.source==4&&selected.receivedAt==start+100);
   incoming(4,150000,btc::QuoteKind::BboMidpoint); // Valid transport data, rejected market outlier.
   assert(acceptedQuotes==accepted&&guard.price==83310.4&&needConfirmation&&!memcmp(canonical,candleSeries,sizeof(canonical)));
-  assert(quotes.choose(testMillis,83310,0,guard.price,true,selected,live::currentBookMask)&&selected.source==0);
-  packets.clear();refreshNixies(testMillis);assertBoundedPriceFrame(83310.4,84567,83310);assert(shownSource==0&&shownQuoteReceived==testMillis&&displayEstimated&&!selectionHolds); // Rejected books cannot anchor a synthetic display.
+  packets.clear();refreshNixies(testMillis);assertPriceFrame(83310.4);
+  assert(shownSource==0&&shownQuoteReceived==testMillis&&!displayEstimated);
   testMillis=start+6200;incoming(4,84572,btc::QuoteKind::BboMidpoint);
   assert(acceptedQuotes==accepted+1&&!needConfirmation&&!memcmp(canonical,candleSeries,sizeof(canonical)));
   packets.clear();refreshNixies(testMillis);assertPriceFrame(84572);assert(shownSource==4&&shownQuoteReceived==testMillis);
-  assert(quotes.choose(testMillis+6000,83310,0,guard.price,true,selected,live::currentBookMask)&&selected.source==4&&selected.receivedAt==testMillis);
-  incoming(4,NAN,btc::QuoteKind::BboMidpoint); // Normalization failure also revokes the head.
-  assert(acceptedQuotes==accepted+1&&quotes.choose(testMillis,83310,0,guard.price,true,selected,live::currentBookMask)&&selected.source==0);
+  incoming(4,NAN,btc::QuoteKind::BboMidpoint); // Invalid data cannot displace the last good price.
+  assert(acceptedQuotes==accepted+1&&!pricePending);
   testMillis+=100;incoming(4,84573,btc::QuoteKind::BboMidpoint);assert(acceptedQuotes==accepted+2);
+  packets.clear();refreshNixies(testMillis);assertPriceFrame(84573);
   live::pending.quote.timestamp=uint32_t(testEpoch)-config::kQuoteMaxAgeSeconds-1;live::queued=true;processLive(testMillis);
-  assert(acceptedQuotes==accepted+2&&quotes.choose(testMillis,83310,0,guard.price,true,selected,live::currentBookMask)&&selected.source==0);
+  assert(acceptedQuotes==accepted+2&&!pricePending);
   assert(!memcmp(canonical,candleSeries,sizeof(canonical)));
   live::currentBookMask=0;live::providerMask=3;live::pending={};
-  std::cout<<"PASS: rejected, unnormalizable and stale current BBO publications revoke the previous head's live-state eligibility; a later accepted publication restores eligibility with its real receipt time and leaves canonical candles unchanged\n";
+  std::cout<<"PASS: rejected, unnormalizable and stale current BBO publications leave the last accepted price intact, a later accepted publication is shown with its real receipt time and leaves canonical candles unchanged\n";
 }
 void healthyFeedSchedulingRuntimeTests(){
   auto tickAndFrame=[&](uint32_t at,double price){
     testMillis=at;btc::Quote tick;tick.price=price;tick.timestamp=uint32_t(testEpoch);
     acceptQuote(tick,0,at,uint32_t(testEpoch),at);
-    quotes.clear();quotes.put(price,0,at,uint32_t(testEpoch));
     packets.clear();refreshNixies(at);assertPriceFrame(shownDigits);
-    assert(shownPrice==price&&std::abs(double(shownDigits)-price)<=btc::DisplayMotion::radius(price));
+    assert(shownPrice==price&&shownDigits==uint32_t(std::floor(price+.5))&&!displayEstimated);
   };
   auto prepare=[&](unsigned frequency,uint32_t start){
     resetCandleRuntime();testMillis=start;refreshDial.stable=frequency;cadenceTestActive=false;
-    guard.acceptedAt=fx.receivedAt=lastQuoteReceived=lastChartTickAt=start;initialOtaGraceUntil=streamWarmupUntil=start;
+    guard.acceptedAt=fx.receivedAt=latest.receivedAt=lastChartTickAt=start;initialOtaGraceUntil=streamWarmupUntil=start;
     nextQuoteAt=start;for(auto& deadline:nextHistoryAt)deadline=start+20000000;
     for(auto& state:rotation.states)state.availableAt=start;
     shownPrice=0;nextNixieAt=start;tickAndFrame(start,83300);
-    assert(!needDifferentQuote&&!differentQuoteSince);
   };
   // A confirmed single healthy feed is enough for genuine market data.
-  // Cosmetic motion must not cause recurring REST allocations or remove it
+  // Repeated prices must not cause recurring REST allocations or remove it
   // while waiting for a second stream, at any selected rendering cadence.
   unsigned calls;
   for(unsigned frequency=0;frequency<5;++frequency){
     uint32_t start=testMillis+10000;prepare(frequency,start);calls=market::calls;
     live::connectionCount=1;live::providerMask=1;
-    unsigned count=frequency==0?1800:120;uint32_t previous=shownDigits,prior=0;
+    unsigned count=frequency==0?1800:120;
     for(unsigned frame=1;frame<=count;++frame){
       tickAndFrame(start+frame*config::kRefreshMs[frequency],83300);
-      assert(shownDigits!=previous&&(!prior||shownDigits!=prior));prior=previous;previous=shownDigits;
+      assert(shownDigits==83300&&shownQuoteReceived==testMillis);
       schedule(testMillis);assert(market::calls==calls&&!inflight&&!live::busy&&live::connectionCount==1);
-      assert(needDifferentQuote&&differentQuoteSince==start+config::kRefreshMs[frequency]);
     }
-    assert(priceChanges==count&&!priceReversals&&!selectionHolds);
+    assert(!priceChanges&&!priceReversals&&selectionHolds==count);
     tickAndFrame(testMillis+config::kRefreshMs[frequency],83342);
-    assert(!needDifferentQuote&&!differentQuoteSince);schedule(testMillis);assert(market::calls==calls);
+    assert(shownDigits==83342);schedule(testMillis);assert(market::calls==calls);
   }
 
   // Genuine loss of live data and independent confirmation still dispatch
   // REST immediately after grace, respecting provider cooldowns.
   resetCandleRuntime();for(auto& deadline:nextHistoryAt)deadline=testMillis+100000;
   live::healthy=false;nextQuoteAt=testMillis;calls=market::calls;schedule(testMillis);
-  assert(market::calls==calls+1&&market::outstanding.kind==market::Kind::Quote&&!differentQuoteSince);
+  assert(market::calls==calls+1&&market::outstanding.kind==market::Kind::Quote);
   market::complete();processResult(testMillis);
   resetCandleRuntime();for(auto& deadline:nextHistoryAt)deadline=testMillis+100000;
   needConfirmation=true;nextQuoteAt=testMillis;calls=market::calls;schedule(testMillis);
-  assert(market::calls==calls+1&&market::outstanding.kind==market::Kind::Quote&&!differentQuoteSince);
+  assert(market::calls==calls+1&&market::outstanding.kind==market::Kind::Quote);
   market::complete();processResult(testMillis);
 
   // The same no-REST policy survives wrap and a first repeated frame at zero.
   for(uint32_t initial:{UINT32_MAX-3000,UINT32_MAX-99}){
     prepare(0,initial);calls=market::calls;uint32_t miss=initial+100;tickAndFrame(miss,83300);
-    assert(needDifferentQuote&&differentQuoteSince==miss);
+    assert(shownQuoteReceived==miss);
     for(unsigned elapsed=100;elapsed<=4900;elapsed+=100){tickAndFrame(miss+elapsed,83300);schedule(testMillis);
-      assert(market::calls==calls&&differentQuoteSince==miss&&!live::busy);}
+      assert(market::calls==calls&&!live::busy);}
     testMillis=miss+4999;schedule(testMillis);assert(market::calls==calls);
     tickAndFrame(miss+5000,83300);schedule(testMillis);assert(market::calls==calls&&!inflight&&!live::busy);
   }
-  needDifferentQuote=false;differentQuoteSince=0;
-  std::cout<<"PASS: healthy unchanged single-feed quotes keep all five cosmetic cadences moving without REST/TLS churn, including 180 seconds at100 ms and rollover; genuine outage/confirmation retain prompt fallback\n";
+
+  std::cout<<"PASS: healthy unchanged single-feed quotes refresh at all five intervals without REST/TLS churn, including 180 seconds at 100 ms and rollover; genuine outage/confirmation retain prompt fallback\n";
 }
 void immutableOtaGraceRuntimeTests(){
   for(uint32_t start:{testMillis+10000,UINT32_MAX-10000}){
     resetCandleRuntime();testMillis=start;streamWarmupStarted=false;initialOtaGraceUntil=0;
     live::healthy=true;live::connectionCount=1;live::providerMask=1;
-    guard.acceptedAt=lastQuoteReceived=fx.receivedAt=start;nextQuoteAt=start+200000;
+    guard.acceptedAt=latest.receivedAt=fx.receivedAt=start;nextQuoteAt=start+200000;
     for(auto& deadline:nextHistoryAt)deadline=start+200000;
     ota::due=true;unsigned calls=market::calls;schedule(start);
     const uint32_t initial=start+35000;
@@ -709,7 +712,7 @@ void immutableOtaGraceRuntimeTests(){
 }
 void startupAndDialRegressionTests(){
   for(auto& s:candleSeries)s={}; // Fresh-boot chart samples.
-  testMillis+=6000;refreshDial=btc::Dial(0);guard=btc::PriceGuard{};quotes.clear();priceSequence.clear();shownPrice=0;
+  testMillis+=6000;refreshDial=btc::Dial(0);guard=btc::PriceGuard{};latest={};pricePending=false;shownPrice=0;
   display::blankPrice();packets.clear();refreshNixies(testMillis);
   assert(packets.size()==1&&packets[0].selected==16&&packets[0].bytes[10]==0xC0);
   testMillis+=100;packets.clear();refreshNixies(testMillis);draw(testMillis);
@@ -722,13 +725,12 @@ void startupAndDialRegressionTests(){
   auto tick=[&](double price){live::pending.quote.price=price;live::pending.quote.timestamp=uint32_t(testEpoch);live::pending.receivedAt=testMillis;live::pending.source=0;live::queued=true;processLive(testMillis);};
   tick(80000.25);assert(guard.price==80000.25&&!guard.confirmed()&&needConfirmation);
   packets.clear();refreshNixies(testMillis);assertPriceFrame(80000);assert(nextNixieAt==testMillis+100);
-  testMillis+=500;tick(80000.25);packets.clear();refreshNixies(testMillis);assertBoundedPriceFrame(80000.25,80000,0);
-  uint32_t last=shownDigits,prior=80000;
-  testMillis+=500;tick(80000.25);packets.clear();refreshNixies(testMillis);assertBoundedPriceFrame(80000.25,last,prior);prior=last;last=shownDigits;
-  uint32_t received=lastQuoteReceived;
+  testMillis+=500;tick(80000.25);packets.clear();refreshNixies(testMillis);assertPriceFrame(80000.25);
+  testMillis+=500;tick(80000.25);packets.clear();refreshNixies(testMillis);assertPriceFrame(80000.25);
+  uint32_t received=latest.receivedAt;
   for(unsigned frame=0;frame<24;++frame){ // 12-second reconnect, no fabricated input ticks.
-    testMillis+=500;packets.clear();refreshNixies(testMillis);assertBoundedPriceFrame(80000.25,last,prior);
-    assert(lastQuoteReceived==received&&shownQuoteReceived==received&&guard.price==80000.25);prior=last;last=shownDigits;
+    testMillis+=500;packets.clear();refreshNixies(testMillis);assertPriceFrame(80000.25);
+    assert(latest.receivedAt==received&&shownQuoteReceived==received&&guard.price==80000.25);
   }
   // Replay the fresh lowest-detent measurements after a stable 1-hour
   // setting. The assembled frequency switch is reversed; all voltages in
@@ -738,16 +740,16 @@ void startupAndDialRegressionTests(){
     adc[35]=measured;readDials(testMillis);testMillis+=25;
   }
   assert(refreshDial.initialized&&refreshDial.stable==0&&nextNixieAt==testMillis-25);
-  tick(80000.25);packets.clear();refreshNixies(testMillis);assertBoundedPriceFrame(80000.25,last,prior);prior=last;last=shownDigits;
+  tick(80000.25);packets.clear();refreshNixies(testMillis);assertPriceFrame(80000.25);
   uint32_t deadline=nextNixieAt;assert(deadline==testMillis+75);
   testMillis=deadline-1;packets.clear();refreshNixies(testMillis);assert(packets.empty());
-  testMillis=deadline;tick(80000.25);refreshNixies(testMillis);assertBoundedPriceFrame(80000.25,last,prior);
+  testMillis=deadline;tick(80000.25);refreshNixies(testMillis);assertPriceFrame(80000.25);
   // Background confirmation must leave a previously lit value usable.
-  btc::Quote independent;independent.price=80005;independent.timestamp=uint32_t(testEpoch);
+  btc::Quote independent;independent.price=80005;independent.timestamp=uint32_t(++testEpoch);
   acceptQuote(independent,1,testMillis,uint32_t(testEpoch),testMillis);
   assert(guard.confirmed()&&!needConfirmation&&guard.price==80005);
   // First-price/confirmation network deadlines cannot inherit a 1-hour dial.
-  guard=btc::PriceGuard{};quotes.clear();priceSequence.clear();refreshDial.stable=4;nextQuoteAt=testMillis+3600000;
+  guard=btc::PriceGuard{};latest={};pricePending=false;refreshDial.stable=4;nextQuoteAt=testMillis+3600000;
   tick(80000.25);assert(!guard.confirmed()&&nextQuoteAt==testMillis);
   liveReady=false;streamWarmupStarted=true;streamWarmupUntil=testMillis-1;
   for(auto& state:rotation.states){state.availableAt=testMillis;state.failures=0;}
@@ -762,7 +764,7 @@ void startupAndDialRegressionTests(){
   std::cout<<"PASS: first-source display, startup chase, 500 ms tube packets during a 12-second reconnect without new ticks, fresh reversed-contact measurements recovering from 1-hour frequency, dial-independent confirmation and OTA without market data\n";
 }
 void tubeDiagnosticTests(){
-  guard=btc::PriceGuard{};quotes.clear();priceSequence.clear();testMillis+=6000;Serial.input="tube-test\n";serialCommands(testMillis);
+  guard=btc::PriceGuard{};latest={};pricePending=false;testMillis+=6000;Serial.input="tube-test\n";serialCommands(testMillis);
   uint32_t start=testMillis;display::blankPrice();
   for(unsigned step=0;step<10;++step){
     testMillis=start+step*500;packets.clear();refreshNixies(testMillis);
@@ -777,19 +779,18 @@ void tubeDiagnosticTests(){
   assert(packets.size()==6&&packets.back().selected==16&&packets.back().bytes[10]==0xC0); // Return to startup chase with no market.
   btc::Quote tick;tick.price=83300;tick.timestamp=uint32_t(testEpoch);acceptQuote(tick,0,testMillis,uint32_t(testEpoch),testMillis);
   packets.clear();refreshNixies(testMillis);assertPriceFrame(83300);assert(!tubeTestEndsAt);
-  // Diagnostics clear shownPrice but preserve the distinct-price sequence.
-  // Restoring a fresh guard fallback must still reject its forbidden prior
-  // number, even though the restored frame follows the first-frame path.
-  testMillis+=6000;refreshDial.stable=0;quotes.clear();guard=btc::PriceGuard{};
-  assert(guard.accept(83310.4,0,testMillis)&&guard.accept(83310.4,1,testMillis));
-  priceSequence.clear();priceSequence.record(83310);priceSequence.record(83342);
-  shownPrice=83342;shownDigits=83342;tubeTestEndsAt=testMillis+5000;
-  display::blankPrice();packets.clear();refreshNixies(testMillis);assert(!shownPrice&&priceSequence.latest()==83342&&packets.size()==6);
-  testMillis+=5000;lastQuoteReceived=guard.acceptedAt=testMillis;lastPriceEpoch=uint32_t(testEpoch);lastAcceptedSource=0;
-  auto beforeBook=quotes;auto beforeGuard=guard;uint32_t accepted=acceptedQuotes;
-  packets.clear();refreshNixies(testMillis);assertBoundedPriceFrame(83310.4,83342,83310);
-  assert(!tubeTestEndsAt&&displayEstimated&&shownPrice==83310.4&&shownQuoteReceived==testMillis);
-  assert(acceptedQuotes==accepted&&!memcmp(&beforeBook,&quotes,sizeof(quotes))&&!memcmp(&beforeGuard,&guard,sizeof(guard)));
+  // Multiple arrivals during a test restore only the newest valid price.
+  testMillis+=6000;refreshDial.stable=0;tubeTestEndsAt=testMillis+5000;
+  display::blankPrice();packets.clear();refreshNixies(testMillis);assert(!shownPrice&&packets.size()==6);
+  for(double price:{83342.0,83310.4}){
+    tick.price=price;tick.timestamp=uint32_t(++testEpoch);++testMillis;
+    acceptQuote(tick,0,testMillis,tick.timestamp,testMillis);
+    packets.clear();refreshNixies(testMillis);assert(packets.empty()&&pricePending);
+  }
+  uint32_t receipt=testMillis,accepted=acceptedQuotes;
+  testMillis=tubeTestEndsAt;packets.clear();refreshNixies(testMillis);assertPriceFrame(83310.4);
+  assert(!tubeTestEndsAt&&!displayEstimated&&shownPrice==83310.4&&shownQuoteReceived==receipt);
+  assert(acceptedQuotes==accepted&&!pricePending);
   std::cout<<"PASS: explicit five-second tube diagnostic advances every cathode on all six CS lines at 500 ms without prices, then restores the live/startup display\n";
 }
 void temporaryCadenceTests(){
@@ -798,19 +799,19 @@ void temporaryCadenceTests(){
   for(uint32_t start:{testMillis+6000,UINT32_MAX-14999}){
     testMillis=start;refreshDial.stable=4;timelineDial.stable=3;
     guard=btc::PriceGuard{};guard.accept(83300,0,start);guard.accept(83300,1,start);
-    quotes.clear();priceSequence.clear();shownPrice=0;lastQuoteReceived=start;
+    latest={};pricePending=false;shownPrice=0;latest.receivedAt=start;
     Serial.input="cadence-test\n";serialCommands(start);
     assert(cadenceTestActive&&refreshPeriod()==500&&refreshDial.stable==4);
     uint32_t frames=nixieFrames;
     for(unsigned tick=0;tick<60;++tick){
-      testMillis=start+tick*500;lastQuoteReceived=testMillis;
+      testMillis=start+tick*500;latest.receivedAt=testMillis;
       packets.clear();refreshNixies(testMillis);assert(packets.size()==6);
       assert(nixieFrames==frames+tick+1&&nextNixieAt==testMillis+500);
       nextTelemetryAt=testMillis;publishTelemetry(testMillis);
       assert(telemetry::last.cadenceTest&&telemetry::last.interval==500&&telemetry::last.frequency.selected==4);
       testMillis+=499;packets.clear();refreshNixies(testMillis);assert(packets.empty());
     }
-    testMillis=start+30000;lastQuoteReceived=testMillis;packets.clear();refreshNixies(testMillis);
+    testMillis=start+30000;latest.receivedAt=testMillis;packets.clear();refreshNixies(testMillis);
     assert(!cadenceTestActive&&refreshPeriod()==60000&&packets.size()==6&&nextNixieAt==testMillis+60000);
     assert(refreshDial.stable==4&&timelineDial.stable==3);
   }
@@ -832,7 +833,7 @@ void assembledDialTests(){
     assert(refreshDial.stable==position&&timelineDial.stable==position&&nextNixieAt==testMillis);
     assert(nextDrawAt==testMillis&&nextHistoryAt[position]==testMillis);
     assert(config::kRefreshMs[refreshDial.stable]==periods[position]&&config::kWindowSeconds[timelineDial.stable]==windows[position]);
-    guard.price=83300;quotes.clear();priceSequence.clear();shownPrice=0;lastQuoteReceived=testMillis;
+    guard.price=83300;latest={};pricePending=false;shownPrice=0;latest.receivedAt=testMillis;
     packets.clear();refreshNixies(testMillis);assertPriceFrame(83300); // A fresh isolated scenario starts with the genuine guard reference.
     assert(nextNixieAt==testMillis+periods[position]);
     for(uint16_t invalid:{uint16_t(2269),uint16_t(3300)}){
@@ -842,10 +843,10 @@ void assembledDialTests(){
   }
   std::cout<<"PASS: fresh assembled switch measurements select all five intended frequency/range settings, debounce, immediate real SPI output and unused/open-contact rejection\n";
 }
-void shortRangeAndMotionTests(){
+void shortRangeAndRefreshTests(){
   testMillis+=6000;testEpoch=1800000600;for(auto& s:candleSeries)s={};
   for(unsigned w=0;w<5;++w){candleSeries[w]={};candleScales[w]={};candleDirty[w]=false;nextCandleSave[w]=0;}
-  guard=btc::PriceGuard{};quotes.clear();refreshDial.stable=0;timelineDial.stable=0;shownPrice=0;needConfirmation=false;
+  guard=btc::PriceGuard{};latest={};pricePending=false;refreshDial.stable=0;timelineDial.stable=0;shownPrice=0;needConfirmation=false;
   uint32_t start=testMillis;unsigned writes=fsMock().writes;
   for(unsigned second=0;second<35;++second){
     testMillis=start+second*1000;testEpoch=1800000600+second;btc::Quote q;q.timestamp=uint32_t(testEpoch);q.price=81000+second;
@@ -855,16 +856,15 @@ void shortRangeAndMotionTests(){
   }
   assert(candleSeries[0].count(0,chartNowMs())==21&&fsMock().writes>writes);
   auto plot=btc::makeCandles(candleSeries[0],candleScales[0],0,chartNowMs());assert(__builtin_popcount(plot.valid)==21);
-  // Ten actual deadlines per second retain different real whole-dollar values.
-  quotes.clear();priceSequence.clear();quotes.put(81199,0,testMillis,uint32_t(testEpoch));quotes.put(81203,1,testMillis,uint32_t(testEpoch));quotes.put(81241,2,testMillis,uint32_t(testEpoch));quotes.put(81352,3,testMillis,uint32_t(testEpoch));
-  guard.price=81203;lastQuoteReceived=testMillis;shownPrice=0;nextNixieAt=testMillis;
-  for(unsigned frame=0;frame<10;++frame){testMillis+=100;packets.clear();refreshNixies(testMillis);assert(packets.size()==6);}
-  assert(priceTransitions==9&&priceChanges==9&&multiDigitChanges==9&&minimumFrameGap==100&&maximumFrameGap==100);
-  std::cout<<"PASS: 100 ms distinct real multi-digit frames, 21 fixed OHLC columns from live quotes, bounded range caches and flash checkpoints instead of per-tick writes\n";
+  // Without new ticks the timer sends only the most recent actual price.
+  shownPrice=0;nextNixieAt=testMillis;
+  for(unsigned frame=0;frame<10;++frame){testMillis+=100;packets.clear();refreshNixies(testMillis);assertPriceFrame(81034);}
+  assert(priceTransitions==9&&selectionHolds==9&&!priceChanges&&minimumFrameGap==100&&maximumFrameGap==100);
+  std::cout<<"PASS: 100 ms timer repeats the latest actual price, 21 fixed OHLC columns from live quotes, bounded range caches and flash checkpoints instead of per-tick writes\n";
 }
 void asyncCacheTests(){
   testMillis+=6000;testEpoch=1800001200;guard=btc::PriceGuard{};guard.accept(83300,0,testMillis);guard.accept(83300,1,testMillis);
-  refreshDial.stable=0;shownPrice=0;lastQuoteReceived=testMillis;quotes.clear();live::busy=false;
+  refreshDial.stable=0;shownPrice=0;latest={};latest.receivedAt=testMillis;pricePending=false;live::busy=false;
   for(unsigned w=0;w<5;++w){candleDirty[w]=false;nextCandleSave[w]=0;}
   candleSeries[2]={};candleSeries[2].add(chartNowMs(),83300,2,chartNowMs());candleScales[2].update(candleSeries[2],2,chartNowMs());
   auto snapshot=candleSeries[2];markCandleDirty(2,testMillis);nextCandleSave[2]=testMillis;unsigned writes=fsMock().writes;
@@ -879,7 +879,7 @@ void asyncCacheTests(){
 void streamStarvationRegressionTests(){
   liveReady=true;live::healthy=false;testMillis+=6000;refreshDial.stable=timelineDial.stable=0;
   guard=btc::PriceGuard{};guard.accept(84191,0,testMillis);guard.accept(84191,1,testMillis);
-  shownPrice=84191;shownDigits=84191;lastQuoteReceived=testMillis;needConfirmation=false;needDifferentQuote=true;differentQuoteSince=testMillis-5000;
+  shownPrice=84191;shownDigits=84191;latest.receivedAt=testMillis;needConfirmation=false;
   market::outstanding={market::Kind::Quote,0,0,uint32_t(testEpoch)};market::sent=true;inflight=true;
   market::complete();processResult(testMillis);uint32_t resume=testMillis;
   assert(streamWarmupUntil==resume+35000&&!live::busy);
@@ -897,11 +897,11 @@ void streamStarvationRegressionTests(){
   uint8_t source=market::outstanding.source;uint32_t cooldown=rotation.states[source].availableAt;
   market::complete(false);market::queued.deferred=true;processResult(testMillis);
   assert(!rotation.states[source].failures&&rotation.states[source].availableAt==cooldown&&!live::busy);
-  nextQuoteAt=testMillis+100000;needDifferentQuote=needConfirmation=false;
+  nextQuoteAt=testMillis+100000;needConfirmation=false;
   std::cout<<"PASS: 500 ms/5 min regression gives streams 35 seconds to reconnect, prevents continuous HTTP starvation, and preserves cooldowns on local RAM deferral for genuine confirmation work\n";
 }
 void wirelessRuntimeTests(){
-  live::healthy=true;lastQuoteReceived=testMillis+6000;
+  live::healthy=true;latest.receivedAt=testMillis+6000;
   testMillis+=6000;nextDialsAt=nextRawAt=nextTelemetryAt=testMillis;adc[35]=1774;adc[34]=909;readDials(testMillis);
   assert(frequencyMv==1774&&rangeMv==909&&frequencyDecoded==0&&rangeDecoded==2);
   publishTelemetry(testMillis);assert(telemetry::last.frequency.mv==1774&&telemetry::last.frequency.decoded==0&&telemetry::last.range.mv==909);
@@ -926,4 +926,4 @@ void wirelessRuntimeTests(){
   WiFi.connection=WL_CONNECTED;wifi.loop(testMillis);testMillis+=8001;wifi.loop(testMillis);assert(wifi.online()&&!wifi.portalActive());
   std::cout<<"PASS: actual dial sampling/snapshots, queued signed OTA checks bypassing schedule without interrupting in-flight HTTP, wireless matrix/tube controls and BOOT diagnostics gestures\n";
 }
-int main(){settingsTests();cacheRuntimeTests();sharedCandleRuntimeTests();liveFxRuntimeTests();secondStreamWarmupRuntimeTests();boundedDisplayMotionRuntimeTests();nixieCadenceTests();quoteSelectionRuntimeTests();sequencedPriceRuntimeTests();convertedBookRuntimeTests();canonicalChartRuntimeTests();quietCurrentBookRuntimeTests();rejectedBookRuntimeTests();healthyFeedSchedulingRuntimeTests();immutableOtaGraceRuntimeTests();startupAndDialRegressionTests();tubeDiagnosticTests();temporaryCadenceTests();assembledDialTests();shortRangeAndMotionTests();asyncCacheTests();streamStarvationRegressionTests();wirelessRuntimeTests();soak();}
+int main(){settingsTests();cacheRuntimeTests();sharedCandleRuntimeTests();liveFxRuntimeTests();secondStreamWarmupRuntimeTests();quietDisplayRuntimeTests();nixieCadenceTests();latestPriceRuntimeTests();delayedHttpRuntimeTests();convertedBookRuntimeTests();canonicalChartRuntimeTests();quietCurrentBookRuntimeTests();rejectedBookRuntimeTests();healthyFeedSchedulingRuntimeTests();immutableOtaGraceRuntimeTests();startupAndDialRegressionTests();tubeDiagnosticTests();temporaryCadenceTests();assembledDialTests();shortRangeAndRefreshTests();asyncCacheTests();streamStarvationRegressionTests();wirelessRuntimeTests();soak();}

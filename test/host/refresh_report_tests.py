@@ -1,4 +1,4 @@
-"""The physical verifier must reject stale/no-motion data despite perfect timers."""
+"""Check legacy fixed-cadence and current immediate-price UART reports."""
 import importlib.util
 import sys
 import types
@@ -20,3 +20,24 @@ assert not summary(header+frames.replace('digits=80001','digits=80002')+tail)['p
 assert not summary(header+frames+tail+'task_wdt: triggered')['pass']
 assert not summary(header+frames.replace('source=Coinbase','source=Kraken')+tail)['pass']
 print('PASS: physical report checks actual digits, cosmetic error bounds, source diversity, freshness, deadlines and device faults')
+
+def latest(data, version='1.0.39'):
+    return verify.summarize(header.replace('1.0.9', version)+data+tail, 1, version, 500, 4, 10, 5000)
+
+burst=''.join(
+    f'Nixie frame at {at} ms: {price} interval=500 ms gap={gap} ms quoteAge=2 ms source=Coinbase digits={digits} estimated=no\n'
+    for at, gap, price, digits in [(1000, 500, '80000.49', 80000), (1002, 2, '80000.51', 80001),
+                                  (1003, 1, '80000.49', 80000), (1500, 497, '80000.49', 80000)])
+for version in ['1.0.39', '1.0.100', '1.1.0']:
+    report=latest(burst, version)
+    assert report['pass'] and report['gap_ms']['min']==1 and report['whole_dollar_changes']==2
+    assert report['estimated_frames']==0
+assert latest(burst.replace('80000.49', '80000.50'))['pass']  # A printed half dollar can round either way.
+assert not latest(burst.replace('digits=80001', 'digits=80000'))['pass']
+assert not latest(burst.replace('digits=80001', ''))['pass']
+assert not latest(burst.replace('estimated=no', ''))['pass']
+report=latest(burst.replace('estimated=no', 'estimated=yes', 1))
+assert not report['pass'] and report['estimated_frames']==1
+assert not latest(burst.replace('gap=497', 'gap=511'))['pass']
+assert not latest(burst.replace('quoteAge=2', 'quoteAge=5001'))['pass']
+print('PASS: instant and repeated real frames, reversals, rounding, estimate rejection, freshness and maximum gaps')

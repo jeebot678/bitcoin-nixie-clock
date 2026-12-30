@@ -167,6 +167,9 @@ void fetch(const market::Request& request) {
           response.epoch=uint32_t(time(nullptr));
           response.ok=history ? btc::parseHistory(document.as<JsonVariantConst>(),request.source==2,request.window,endEpoch,response.history,historyStart)
                               : btc::parseQuote(btc::kSources[request.source].provider,document.as<JsonVariantConst>(),response.epoch,response.quote);
+          // Without an exchange timestamp, use the validated HTTP Date.
+          // Finishing a slow read must not make a cached snapshot look newer.
+          if(response.ok&&!history&&!response.quote.timestamp)response.epoch=serverDate;
           if (!response.ok) { int code=apiError(document.as<JsonVariantConst>()); if (code) response.status=code; }
         } else Serial.printf("%s JSON failed: %s\n",btc::kSources[request.source].name,error.c_str());
       }

@@ -37,6 +37,12 @@ HttpResponse fixture(const std::string& path){HttpResponse reply;std::string bod
 int main(int argc,char** argv){assert(argc==4);std::string directory=argv[1];testEpoch=time_t(strtoul(argv[2],nullptr,10));WiFi.connection=WL_CONNECTED;
   const char* names[]={"coinbase","kraken","bitstamp","gemini","bitfinex","binance","okx","kucoin","gate","bitget","mexc"};
   for(uint8_t source=0;source<11;++source){httpResponses()[btc::kSources[source].url]=fixture(directory+"/"+names[source]+".json");fetch({market::Kind::Quote,source,0,uint32_t(testEpoch)});assert(response.ok&&response.quote.price>80000);}
+  // The HTTP completion time must not promote an older undated snapshot.
+  auto& snapshot=httpResponses()[btc::kSources[3].url];
+  time_t serverTime=testEpoch-4;char date[64];
+  strftime(date,sizeof(date),"%a, %d %b %Y %H:%M:%S GMT",gmtime(&serverTime));
+  snapshot.headers["Date"]=date;fetch({market::Kind::Quote,3,0,uint32_t(testEpoch)});
+  assert(response.ok&&!response.quote.timestamp&&response.epoch==uint32_t(serverTime));
   testEpoch=time_t(strtoul(argv[3],nullptr,10));
   const char* windows[]={"unused","unused","5m","30m","hour"};
   for(uint8_t source=1;source<=2;++source)for(uint8_t window=2;window<5;++window){uint32_t interval=config::kCandleSeconds[window];

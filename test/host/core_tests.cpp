@@ -292,6 +292,9 @@ void fixtures(const std::string& directory,uint32_t now,uint32_t historyEpoch) {
   const char* names[]={"coinbase","kraken","bitstamp","gemini","bitfinex","binance","okx","kucoin","gate","bitget","mexc"};
   for(size_t i=0;i<11;++i){DynamicJsonDocument doc(16000);assert(!deserializeJson(doc,readFile(directory+"/"+names[i]+".json")));btc::Quote quote;
     assert(btc::parseQuote(btc::kSources[i].provider,doc.as<JsonVariantConst>(),now,quote));assert(quote.price>80000&&quote.price<90000);
+    if(i==6)assert(quote.timestampMs==1791668429369ULL);
+    if(i==7)assert(quote.timestampMs==1791668423532ULL);
+    if(i==9)assert(quote.timestampMs==1791668430193ULL);
     if(quote.timestamp) assert(!btc::parseQuote(btc::kSources[i].provider,doc.as<JsonVariantConst>(),now+1000,quote));
     if(i==1)assert(quote.usdtUsd>.99&&quote.usdtUsd<1.01);
     assert(!btc::parseQuote(btc::kSources[i].provider,JsonVariantConst(),now,quote));
